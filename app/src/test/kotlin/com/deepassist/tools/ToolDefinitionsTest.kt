@@ -1,6 +1,8 @@
 package com.deepassist.tools
 
-import com.deepassist.llm.DeepSeekClient
+import com.deepassist.llm.ChatApiClient
+import com.deepassist.llm.ChatProvider
+import com.deepassist.llm.LlmClient
 import com.google.gson.GsonBuilder
 import java.io.File
 import org.junit.Assert.assertEquals
@@ -11,7 +13,7 @@ class ToolDefinitionsTest {
 
     @Test
     fun everyToolIsWellFormed() {
-        val definitions = ToolRegistry({ null }, DeepSeekClient { "" }).getDefinitions()
+        val definitions = ToolRegistry({ null }, LlmClient(ChatApiClient(ChatProvider.MUSE) { "" }, { "" }, ChatApiClient(ChatProvider.DEEPSEEK) { "" }, { "" })).getDefinitions()
         val names = definitions.map { it.function.name }
         assertEquals("duplicate tool names", names.size, names.toSet().size)
         for (d in definitions) {

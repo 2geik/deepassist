@@ -12,6 +12,8 @@ import android.util.Base64
 import com.deepassist.util.DiagLog
 import com.google.gson.Gson
 import com.google.gson.JsonObject
+import java.io.ByteArrayOutputStream
+import java.io.File
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -39,12 +41,16 @@ import okhttp3.WebSocketListener
  * with the text as its only input, so nothing accumulates in the session and the
  * model reads exactly that text. Audio streams back as 24 kHz PCM16 and plays as
  * it arrives.
+ *
+ * Fixed phrases asked with `cache = true` are kept on the phone after their first
+ * complete playback ([PhraseAudioCache]) and later play from there, free and at once.
  */
-class RealtimeTts(private val apiKeyProvider: () -> String) {
+class RealtimeTts(private val apiKeyProvider: () -> String, cacheDir: File? = null) {
 
     enum class Outcome { PLAYED, FAILED, STOPPED }
 
     private val gson = Gson()
+    private val phraseCache = cacheDir?.let { PhraseAudioCache(it, "$MODEL|$VOICE|$SPEED|$SAMPLE_RATE") }
     private val client = OkHttpClient.Builder().forApi("openai-tts")
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
@@ -140,13 +146,18 @@ class RealtimeTts(private val apiKeyProvider: () -> String) {
      * [FIRST_AUDIO_TIMEOUT_MS]) — the caller uses the on-device voice. STOPPED
      * when [stop] cut it.
      */
-    suspend fun speak(text: String, onFirstAudio: () -> Unit = {}): Outcome = speaking.withLock {
-        withContext(Dispatchers.IO) { speakLocked(text, onFirstAudio) }
-    }
+    suspend fun speak(text: String, cache: Boolean = false, onFirstAudio: () -> Unit = {}): Outcome =
+        speaking.withLock {
+            withContext(Dispatchers.IO) { speakLocked(text, cache, onFirstAudio) }
+        }
 
-    private suspend fun speakLocked(text: String, onFirstAudio: () -> Unit): Outcome {
+    /** The phrase's audio is on the phone: it plays without the network. */
+    fun hasCached(text: String): Boolean = phraseCache?.has(text) == true
+
+    private suspend fun speakLocked(text: String, cache: Boolean, onFirstAudio: () -> Unit): Outcome {
         if (text.isBlank()) return Outcome.PLAYED
         stopRequested = false
+        if (cache) phraseCache?.get(text)?.let { return playCached(it, onFirstAudio) }
         val start = SystemClock.elapsedRealtime()
         warmUp()
         val c = conn ?: return Outcome.FAILED
@@ -164,7 +175,9 @@ class RealtimeTts(private val apiKeyProvider: () -> String) {
         var track: AudioTrack? = null
         var framesWritten = 0L
         var played = false
+        var complete = false
         var responseId: String? = null
+        val recorded = if (cache && phraseCache != null) ByteArrayOutputStream() else null
         try {
             responseActive = true
             c.send(responseCreate(text.take(MAX_CHARS)))
@@ -200,6 +213,7 @@ class RealtimeTts(private val apiKeyProvider: () -> String) {
                         } ?: return Outcome.FAILED
                         if (!write(t, pcm)) return Outcome.STOPPED // released by stop()
                         framesWritten += pcm.size / 2
+                        recorded?.write(pcm)
                         if (!played) {
                             played = true
                             DiagLog.event("Speech", "realtime TTS first audio ${SystemClock.elapsedRealtime() - start} ms")
@@ -213,6 +227,7 @@ class RealtimeTts(private val apiKeyProvider: () -> String) {
                     "response.output_audio.done" -> {
                         if (responseId != null && ev.get("response_id")?.asString == responseId) {
                             responseActive = false
+                            complete = true
                             break
                         }
                     }
@@ -221,11 +236,15 @@ class RealtimeTts(private val apiKeyProvider: () -> String) {
                         val id = ev.getAsJsonObject("response")?.get("id")?.asString
                         if (responseId != null && id == responseId) {
                             responseActive = false
+                            complete = true
                             break
                         }
                     }
 
                     "error" -> {
+                        // The answer to a cancel sent for an earlier, already finished
+                        // response: not about this one
+                        if (errorCode(ev) == STALE_CANCEL_ERROR) continue
                         if (!played) return Outcome.FAILED
                         break
                     }
@@ -233,6 +252,8 @@ class RealtimeTts(private val apiKeyProvider: () -> String) {
             }
             if (stopRequested) return Outcome.STOPPED
             if (!played) return Outcome.FAILED
+            // Only whole audio is kept: a cut or failed response would replay cut
+            if (complete && recorded != null) phraseCache?.put(text, recorded.toByteArray())
             track?.let { drain(it, framesWritten) }
             return if (stopRequested) Outcome.STOPPED else Outcome.PLAYED
         } catch (e: CancellationException) {
@@ -246,6 +267,34 @@ class RealtimeTts(private val apiKeyProvider: () -> String) {
                 runCatching { it.release() }
                 if (currentTrack === it) currentTrack = null
             }
+        }
+    }
+
+    private fun errorCode(ev: JsonObject): String? =
+        ev.getAsJsonObject("error")?.get("code")?.takeIf { it.isJsonPrimitive }?.asString
+
+    /** Plays a phrase's stored audio the way a streamed one plays. */
+    private suspend fun playCached(pcm: ByteArray, onFirstAudio: () -> Unit): Outcome {
+        val track = createTrack() ?: return Outcome.FAILED
+        currentTrack = track
+        try {
+            write(track, ByteArray(LEAD_IN_BYTES))
+            var frames = LEAD_IN_BYTES / 2L
+            var offset = 0
+            while (offset < pcm.size) {
+                if (stopRequested) return Outcome.STOPPED
+                val end = minOf(offset + CACHED_CHUNK_BYTES, pcm.size)
+                if (!write(track, pcm.copyOfRange(offset, end))) return Outcome.STOPPED
+                frames += (end - offset) / 2
+                if (offset == 0) onFirstAudio()
+                offset = end
+            }
+            DiagLog.event("Speech", "realtime TTS cached phrase")
+            drain(track, frames)
+            return if (stopRequested) Outcome.STOPPED else Outcome.PLAYED
+        } finally {
+            runCatching { track.release() }
+            if (currentTrack === track) currentTrack = null
         }
     }
 
@@ -374,6 +423,8 @@ class RealtimeTts(private val apiKeyProvider: () -> String) {
         private const val SPEED = 1.1
         private const val SAMPLE_RATE = 24_000
         private const val MAX_CHARS = 4_000
+        private const val CACHED_CHUNK_BYTES = 8_192
+        private const val STALE_CANCEL_ERROR = "response_cancel_not_active"
 
         /** No sound within this (including connecting) → the on-device voice reads it. */
         private const val FIRST_AUDIO_TIMEOUT_MS = 3_000L

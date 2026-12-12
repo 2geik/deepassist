@@ -2,9 +2,9 @@ package com.deepassist.tools
 
 import android.content.Context
 import com.deepassist.data.ToolDefinition
-import com.deepassist.llm.DeepSeekClient
+import com.deepassist.llm.LlmClient
 
-class ToolRegistry(askUserCallback: suspend (String) -> String?, deepSeek: DeepSeekClient) {
+class ToolRegistry(askUserCallback: suspend (String) -> String?, llm: LlmClient) {
 
     private val tools = linkedMapOf<String, Tool>()
 
@@ -23,9 +23,9 @@ class ToolRegistry(askUserCallback: suspend (String) -> String?, deepSeek: DeepS
         register(WebSearchTool())
         register(WebPageTool())
         register(DeviceInfoTool())
-        register(CameraLookTool(deepSeek))
-        register(ReadScreenTool(deepSeek))
-        register(UsePhoneTool(deepSeek))
+        register(CameraLookTool(llm))
+        register(ReadScreenTool(llm))
+        register(UsePhoneTool(llm))
         register(YoutubeMusicTool())
         register(YoutubeVideoTool())
         register(WatchHistoryTool())

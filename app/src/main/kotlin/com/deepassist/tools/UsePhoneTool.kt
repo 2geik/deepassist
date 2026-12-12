@@ -7,7 +7,7 @@ import com.deepassist.agent.ScreenAgent
 import com.deepassist.agent.ShortcutStore
 import com.deepassist.data.ToolProperty
 import com.deepassist.data.ToolResult
-import com.deepassist.llm.DeepSeekClient
+import com.deepassist.llm.LlmClient
 import com.deepassist.service.AccessibilitySvc
 import com.deepassist.speech.Earcons
 import com.google.gson.JsonObject
@@ -17,7 +17,7 @@ import com.google.gson.JsonObject
  * (settings, in-app navigation, forms) is done by looking at the screen and
  * tapping, with a spoken yes before messages and payments.
  */
-class UsePhoneTool(private val deepSeek: DeepSeekClient) : Tool() {
+class UsePhoneTool(private val llm: LlmClient) : Tool() {
 
     override val name = "use_phone"
     override val description =
@@ -61,7 +61,7 @@ class UsePhoneTool(private val deepSeek: DeepSeekClient) : Tool() {
             val agent = ScreenAgent(
                 context = context,
                 service = service,
-                deepSeek = deepSeek,
+                llm = llm,
                 say = { text -> say?.invoke(text) },
                 ask = { question -> askUser?.invoke(question) },
                 tick = { playEarcon?.invoke(Earcons.Sound.TICK) }

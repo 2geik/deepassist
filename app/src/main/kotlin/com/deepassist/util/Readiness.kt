@@ -12,7 +12,7 @@ object Readiness {
     fun problems(context: Context): List<String> {
         val store = SecureStore(context)
         val list = mutableListOf<String>()
-        if (!store.hasOpenAiKey() || !store.hasDeepSeekKey()) list += "API anahtarları bu derlemede yok"
+        if (!store.hasOpenAiKey() || !store.hasLlmKey()) list += "API anahtarları bu derlemede yok"
         if (!PermissionsHelper.hasAllRuntimePermissions(context)) list += "Temel izinler (mikrofon, rehber, kamera...)"
         if (!PermissionsHelper.hasOverlay(context)) list += "Ekran üstü gösterim izni"
         when {

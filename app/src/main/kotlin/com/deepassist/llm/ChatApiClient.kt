@@ -42,8 +42,64 @@ class AccumulatingToolCall(val index: Int) {
     )
 }
 
-/** A DeepSeek call that got an HTTP error back (the body is logged, never shown). */
-class DeepSeekHttpException(val code: Int) : IOException("DeepSeek HTTP $code")
+/** A chat API call that got an HTTP error back (the body is logged, never shown). */
+class ChatHttpException(val provider: String, val code: Int) : IOException("$provider HTTP $code")
+
+/** A language model service the assistant can talk to. */
+interface ChatBackend {
+    /** Short name for logs: "muse", "deepseek". */
+    val name: String
+
+    fun streamChat(messages: List<Message>, tools: List<ToolDefinition>): Flow<StreamEvent>
+
+    /** Non-streaming completion used for tool-result follow-ups; null on any failure. */
+    suspend fun complete(messages: List<Message>, tools: List<ToolDefinition>): Message?
+
+    suspend fun describeImage(system: String, question: String, jpeg: ByteArray, maxTokens: Int = 700): Result<String>
+
+    suspend fun completeJson(system: String, user: String, jpeg: ByteArray? = null, maxTokens: Int = 500): Result<String>
+}
+
+/**
+ * One OpenAI-compatible chat completions service. [chatExtras] and [rawExtras] add the
+ * service's own request fields (thinking / reasoning settings) to conversation turns and
+ * to the one-shot image and JSON calls.
+ */
+class ChatProvider(
+    /** Short name for logs: "muse", "deepseek". */
+    val name: String,
+    val endpoint: String,
+    val model: String,
+    val chatExtras: (List<Message>) -> Map<String, Any> = { emptyMap() },
+    val rawExtras: Map<String, Any> = emptyMap()
+) {
+    companion object {
+        /** Meta Muse Ember 1.1 on the Meta Model API (same key as Meta STT). */
+        val MUSE = ChatProvider(
+            name = "muse",
+            endpoint = "https://api.meta.ai/v1/chat/completions",
+            model = "muse-ember-1.1",
+            // Low reasoning keeps a voice turn fast; one-shot calls need none
+            chatExtras = { mapOf("reasoning_effort" to "low") },
+            rawExtras = mapOf("reasoning_effort" to "minimal")
+        )
+
+        val DEEPSEEK = ChatProvider(
+            name = "deepseek",
+            endpoint = "https://api.deepseek.com/chat/completions",
+            model = "deepseek-flash",
+            // deepseek-flash thinks by default and answers HTTP 400 to a tool-call message
+            // without its reasoning, which a turn started on another model never has
+            chatExtras = { messages ->
+                val foreignToolCall = messages.any {
+                    it.role == "assistant" && !it.tool_calls.isNullOrEmpty() && it.reasoning_content.isNullOrEmpty()
+                }
+                if (foreignToolCall) mapOf("thinking" to mapOf("type" to "disabled")) else emptyMap()
+            },
+            rawExtras = mapOf("thinking" to mapOf("type" to "disabled"))
+        )
+    }
+}
 
 data class StreamEvent(
     val contentDelta: String? = null,
@@ -55,20 +111,22 @@ data class StreamEvent(
     val reasoning: String? = null
 )
 
-class DeepSeekClient(private val apiKeyProvider: () -> String) {
+class ChatApiClient(val provider: ChatProvider, private val apiKeyProvider: () -> String) : ChatBackend {
+
+    override val name: String get() = provider.name
 
     private val gson = Gson()
     private val jsonMediaType = "application/json".toMediaType()
-    private val client = OkHttpClient.Builder().forApi("deepseek")
+    private val client = OkHttpClient.Builder().forApi(provider.name)
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 
-    fun streamChat(messages: List<Message>, tools: List<ToolDefinition>): Flow<StreamEvent> = flow {
+    override fun streamChat(messages: List<Message>, tools: List<ToolDefinition>): Flow<StreamEvent> = flow {
         val apiKey = apiKeyProvider()
         if (apiKey.isBlank()) {
-            emit(StreamEvent(error = "DeepSeek API anahtarı ayarlanmamış."))
+            emit(StreamEvent(error = "${provider.name} API anahtarı ayarlanmamış."))
             return@flow
         }
 
@@ -94,12 +152,13 @@ class DeepSeekClient(private val apiKeyProvider: () -> String) {
                         } catch (e: Exception) {
                             null
                         }
-                        emit(StreamEvent(error = "DeepSeek API hatası (HTTP ${resp.code}). ${detail.orEmpty()}"))
+                        DiagLog.event("Net", "${provider.name} HTTP ${resp.code}")
+                        emit(StreamEvent(error = "${provider.name} API hatası (HTTP ${resp.code}). ${detail.orEmpty()}"))
                         return@use
                     }
                     val source = resp.body?.source()
                     if (source == null) {
-                        emit(StreamEvent(error = "DeepSeek API boş yanıt döndürdü."))
+                        emit(StreamEvent(error = "${provider.name} API boş yanıt döndürdü."))
                         return@use
                     }
 
@@ -125,7 +184,7 @@ class DeepSeekClient(private val apiKeyProvider: () -> String) {
                         if (!firstDeltaLogged && (delta?.content != null || delta?.tool_calls != null)) {
                             // The model's own time to its first answer token (reasoning included)
                             firstDeltaLogged = true
-                            DiagLog.event("Net", "deepseek first answer token ${SystemClock.elapsedRealtime() - requestStart} ms")
+                            DiagLog.event("Net", "${provider.name} first answer token ${SystemClock.elapsedRealtime() - requestStart} ms")
                         }
 
                         delta?.reasoning_content?.let { reasoning.append(it) }
@@ -192,7 +251,7 @@ class DeepSeekClient(private val apiKeyProvider: () -> String) {
         .flowOn(Dispatchers.IO)
 
     /** Non-streaming completion used for tool-result follow-ups. */
-    suspend fun complete(messages: List<Message>, tools: List<ToolDefinition>): Message? =
+    override suspend fun complete(messages: List<Message>, tools: List<ToolDefinition>): Message? =
         withContext(Dispatchers.IO) {
             val apiKey = apiKeyProvider()
             if (apiKey.isBlank()) return@withContext null
@@ -200,7 +259,8 @@ class DeepSeekClient(private val apiKeyProvider: () -> String) {
                 val request = buildRequest(apiKey, messages, tools, stream = false)
                 client.newCall(request).execute().use { resp ->
                     if (!resp.isSuccessful) {
-                        Log.w(TAG, "complete HTTP ${resp.code}: ${resp.body?.string()?.take(300)}")
+                        Log.w(TAG, "${provider.name} complete HTTP ${resp.code}: ${resp.body?.string()?.take(300)}")
+                        DiagLog.event("Net", "${provider.name} HTTP ${resp.code}")
                         return@withContext null
                     }
                     val body = resp.body?.string() ?: return@withContext null
@@ -208,7 +268,8 @@ class DeepSeekClient(private val apiKeyProvider: () -> String) {
                     parsed.choices?.firstOrNull()?.message
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "complete failed: ${e.javaClass.simpleName} ${e.message}")
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                Log.w(TAG, "${provider.name} complete failed: ${e.javaClass.simpleName} ${e.message}")
                 null
             }
         }
@@ -218,11 +279,11 @@ class DeepSeekClient(private val apiKeyProvider: () -> String) {
      * 1280 px JPEG). The image travels inline in this request only and never
      * enters the conversation history.
      */
-    suspend fun describeImage(
+    override suspend fun describeImage(
         system: String,
         question: String,
         jpeg: ByteArray,
-        maxTokens: Int = 700
+        maxTokens: Int
     ): Result<String> = rawCompletion(
         system = system,
         userContent = listOf(textPart(question), imagePart(jpeg)),
@@ -234,11 +295,11 @@ class DeepSeekClient(private val apiKeyProvider: () -> String) {
      * A JSON-only answer (response_format json_object, no thinking) — the screen
      * agent's one-action-per-step calls. [jpeg] adds a screenshot when needed.
      */
-    suspend fun completeJson(
+    override suspend fun completeJson(
         system: String,
         user: String,
-        jpeg: ByteArray? = null,
-        maxTokens: Int = 500
+        jpeg: ByteArray?,
+        maxTokens: Int
     ): Result<String> = rawCompletion(
         system = system,
         userContent = listOfNotNull(textPart(user), jpeg?.let { imagePart(it) }),
@@ -253,21 +314,21 @@ class DeepSeekClient(private val apiKeyProvider: () -> String) {
         json: Boolean
     ): Result<String> = withContext(Dispatchers.IO) {
         val apiKey = apiKeyProvider()
-        if (apiKey.isBlank()) return@withContext Result.failure(IOException("DeepSeek key missing"))
+        if (apiKey.isBlank()) return@withContext Result.failure(IOException("${provider.name} key missing"))
         val payload = mutableMapOf<String, Any>(
-            "model" to MODEL,
+            "model" to provider.model,
             "messages" to listOf(
                 mapOf("role" to "system", "content" to system),
                 mapOf("role" to "user", "content" to userContent)
             ),
             "stream" to false,
             "temperature" to 0.3,
-            "max_tokens" to maxTokens,
-            "thinking" to mapOf("type" to "disabled")
+            "max_tokens" to maxTokens
         )
+        payload.putAll(provider.rawExtras)
         if (json) payload["response_format"] = mapOf("type" to "json_object")
         val request = Request.Builder()
-            .url(ENDPOINT)
+            .url(provider.endpoint)
             .addHeader("Authorization", "Bearer $apiKey")
             .post(gson.toJson(payload).toRequestBody(jsonMediaType))
             .build()
@@ -275,8 +336,9 @@ class DeepSeekClient(private val apiKeyProvider: () -> String) {
             client.newCall(request).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    Log.w(TAG, "rawCompletion HTTP ${resp.code}: ${body.take(300)}")
-                    return@withContext Result.failure(DeepSeekHttpException(resp.code))
+                    Log.w(TAG, "${provider.name} rawCompletion HTTP ${resp.code}: ${body.take(300)}")
+                    DiagLog.event("Net", "${provider.name} HTTP ${resp.code}")
+                    return@withContext Result.failure(ChatHttpException(provider.name, resp.code))
                 }
                 val content = JsonParser.parseString(body).asJsonObject
                     .getAsJsonArray("choices")?.firstOrNull()?.asJsonObject
@@ -286,7 +348,8 @@ class DeepSeekClient(private val apiKeyProvider: () -> String) {
                 else Result.success(content.trim())
             }
         } catch (e: Exception) {
-            Log.w(TAG, "rawCompletion failed: ${e.javaClass.simpleName} ${e.message}")
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            Log.w(TAG, "${provider.name} rawCompletion failed: ${e.javaClass.simpleName} ${e.message}")
             Result.failure(e)
         }
     }
@@ -308,7 +371,7 @@ class DeepSeekClient(private val apiKeyProvider: () -> String) {
         stream: Boolean
     ): Request {
         val payload = mutableMapOf<String, Any>(
-            "model" to MODEL,
+            "model" to provider.model,
             "messages" to messages,
             "stream" to stream,
             "temperature" to 0.7
@@ -316,17 +379,16 @@ class DeepSeekClient(private val apiKeyProvider: () -> String) {
         if (tools.isNotEmpty()) {
             payload["tools"] = tools
         }
+        payload.putAll(provider.chatExtras(messages))
         return Request.Builder()
-            .url(ENDPOINT)
+            .url(provider.endpoint)
             .addHeader("Authorization", "Bearer $apiKey")
             .addHeader("Content-Type", "application/json")
             .post(gson.toJson(payload).toRequestBody(jsonMediaType))
             .build()
     }
 
-    companion object {
-        private const val TAG = "DeepSeekClient"
-        private const val ENDPOINT = "https://api.deepseek.com/chat/completions"
-        private const val MODEL = "deepseek-flash"
+    private companion object {
+        const val TAG = "ChatApiClient"
     }
 }

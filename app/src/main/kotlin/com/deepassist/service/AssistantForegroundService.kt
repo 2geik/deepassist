@@ -28,7 +28,9 @@ import com.deepassist.data.ToolCall
 import com.deepassist.data.ToolResult
 import com.deepassist.data.WhatsNew
 import com.deepassist.llm.AccumulatingToolCall
-import com.deepassist.llm.DeepSeekClient
+import com.deepassist.llm.ChatApiClient
+import com.deepassist.llm.ChatProvider
+import com.deepassist.llm.LlmClient
 import com.deepassist.llm.SystemPrompt
 import com.deepassist.llm.ToolParser
 import com.deepassist.speech.AndroidTts
@@ -68,10 +70,10 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * Central orchestrator — cascaded STT (Meta realtime) → DeepSeek LLM → TTS (OpenAI realtime).
+ * Central orchestrator — cascaded STT (Meta realtime) → LLM (Muse Ember, DeepSeek as backup) → TTS (OpenAI realtime).
  *
  * Flow (per turn):
- *   transcribe() → DeepSeek streamChat() → (tool calls? execute,
+ *   transcribe() → LLM streamChat() → (tool calls? execute,
  *   feed results back, repeat) → speak the final answer → reopen mic for
  *   a follow-up command.
  */
@@ -89,7 +91,7 @@ class AssistantForegroundService : Service() {
     private lateinit var conversation: ConversationManager
     private lateinit var toolRegistry: ToolRegistry
 
-    private lateinit var deepSeek: DeepSeekClient
+    private lateinit var llm: LlmClient
     private lateinit var memoryExtractor: MemoryExtractor
     // TTS: OpenAI gpt-realtime-2.1-mini (one session per assistant session), Android TTS as fallback
     private lateinit var realtimeTts: RealtimeTts
@@ -154,14 +156,20 @@ class AssistantForegroundService : Service() {
         notifyStartupStatus()
 
         conversation = ConversationManager()
-        deepSeek = DeepSeekClient { secureStore.deepseekApiKey }
-        memoryExtractor = MemoryExtractor(this, deepSeek)
-        realtimeTts = RealtimeTts { secureStore.openAiApiKey }
+        // Muse Ember answers; DeepSeek takes over when Muse fails
+        llm = LlmClient(
+            primary = ChatApiClient(ChatProvider.MUSE) { secureStore.metaApiKey },
+            primaryKey = { secureStore.metaApiKey },
+            fallback = ChatApiClient(ChatProvider.DEEPSEEK) { secureStore.deepseekApiKey },
+            fallbackKey = { secureStore.deepseekApiKey }
+        )
+        memoryExtractor = MemoryExtractor(this, llm)
+        realtimeTts = RealtimeTts({ secureStore.openAiApiKey }, java.io.File(cacheDir, "tts_phrases"))
         androidTts = AndroidTts(this)
         earcons = Earcons(this)
         metaStt = MetaStt { secureStore.metaApiKey }
         androidStt = AndroidStt(this)
-        toolRegistry = ToolRegistry({ question -> askUser(question) }, deepSeek)
+        toolRegistry = ToolRegistry({ question -> askUser(question) }, llm)
         Tool.playEarcon = { earcons.play(it) }
         Tool.say = { text -> awaitPhrase(); speak(text) }
         Tool.sayQuick = { text -> androidTts.speak(text, volume = CUE_VOLUME) }
@@ -320,23 +328,23 @@ class AssistantForegroundService : Service() {
                     if (text.isNullOrBlank()) {
                         stopWaitingTone()
                         if (turn == 1) {
-                            // Without the DeepSeek key there is no answer to give
-                            if (secureStore.hasDeepSeekKey() && !askedToRepeat) {
+                            // Without a language model key there is no answer to give
+                            if (secureStore.hasLlmKey() && !askedToRepeat) {
                                 // "Tekrar dener misin?" must really listen again: once
                                 askedToRepeat = true
                                 val again = "Seni anlayamadım, tekrar dener misin?"
                                 overlayAssistant(again)
-                                speak(again)
+                                speak(again, cache = true)
                                 turn-- // still the first request
                                 continue
                             }
-                            val hint = if (!secureStore.hasDeepSeekKey()) {
-                                "Bu sürüm DeepSeek anahtarı olmadan derlenmiş, cevap veremiyorum."
+                            val hint = if (!secureStore.hasLlmKey()) {
+                                "Bu sürüm yapay zekâ anahtarı olmadan derlenmiş, cevap veremiyorum."
                             } else {
                                 "Seni yine duyamadım, birazdan tekrar dene."
                             }
                             overlayAssistant(hint)
-                            speakAsync(hint)
+                            speakAsync(hint, cache = true)
                         } else {
                             // Follow-up window stayed silent — close quietly
                             OverlayService.hide(this@AssistantForegroundService)
@@ -388,7 +396,7 @@ class AssistantForegroundService : Service() {
                 // e.g. the microphone refused to start — say so instead of going silent
                 Log.e(TAG, "session $generation failed", e)
                 DiagLog.event("Session", "$generation error ${DiagLog.describe(e)}")
-                runCatching { speak("Üzgünüm, bir sorun oluştu. Tekrar dener misin?") }
+                runCatching { speak("Üzgünüm, bir sorun oluştu. Tekrar dener misin?", cache = true) }
             } finally {
                 // A newer session may already own the shared state — leave it alone
                 if (sessionGeneration.get() == generation) {
@@ -514,7 +522,7 @@ class AssistantForegroundService : Service() {
             var spokeThinking = false
             val content = StringBuilder()
 
-            deepSeek.streamChat(conversation.getMessages(), toolRegistry.getDefinitions())
+            llm.streamChat(conversation.getMessages(), toolRegistry.getDefinitions())
                 .collect { event ->
                     when {
                         event.error != null -> streamError = event.error
@@ -536,7 +544,8 @@ class AssistantForegroundService : Service() {
                                     spokeThinking = true
                                     updateNotification(phrase)
                                     overlayStatus(phrase)
-                                    speakAsync(phrase)
+                                    // A tool's fixed phrase: its audio is kept on the phone
+                                    speakAsync(phrase, cache = true)
                                 }
                             }
                         }
@@ -563,6 +572,8 @@ class AssistantForegroundService : Service() {
         } catch (e: CancellationException) {
             throw e // session ended by the user — not an error
         } catch (e: Exception) {
+            Log.e(TAG, "prompt failed", e)
+            DiagLog.event("Session", "prompt failed ${DiagLog.describe(e)}")
             handleError(e.message ?: "Bilinmeyen hata")
             return true
         } finally {
@@ -572,7 +583,7 @@ class AssistantForegroundService : Service() {
     }
 
     /**
-     * Executes tool calls and feeds results back to DeepSeek. The follow-up
+     * Executes tool calls and feeds results back to the LLM. The follow-up
      * completion may request further tools (e.g. search_contacts → make_phone_call),
      * so this loops until a text answer arrives or MAX_TOOL_ROUNDS is hit.
      *
@@ -605,7 +616,7 @@ class AssistantForegroundService : Service() {
             val results = executeToolCalls(toolCalls, phraseSpoken)
             conversation.addMessages(ToolParser.buildToolCallMessages(toolCalls, results))
 
-            // Tools whose result is the answer itself skip the extra DeepSeek round
+            // Tools whose result is the answer itself skip the extra LLM round
             directAnswer(toolCalls, results)?.let { answer ->
                 conversation.addAssistantMessage(answer)
                 showAndSpeak(answer)
@@ -614,9 +625,9 @@ class AssistantForegroundService : Service() {
 
             updateNotification("Cevap hazırlanıyor...")
             overlayStatus("Cevap hazırlanıyor...")
-            val reply = deepSeek.complete(conversation.getMessages(), toolRegistry.getDefinitions())
+            val reply = llm.complete(conversation.getMessages(), toolRegistry.getDefinitions())
             if (reply == null) {
-                handleError("DeepSeek'ten cevap alınamadı.")
+                handleError("Yapay zekâdan cevap alınamadı.")
                 return true
             }
 
@@ -673,7 +684,8 @@ class AssistantForegroundService : Service() {
                     spoke = true
                     updateNotification(phrase.take(120))
                     overlayStatus(phrase)
-                    speakAsync(phrase)
+                    // Unchanged by the arguments: the tool's fixed phrase, kept on the phone
+                    speakAsync(phrase, cache = phrase == tool.thinkingPhrase)
                 }
             }
 
@@ -790,9 +802,10 @@ class AssistantForegroundService : Service() {
     /**
      * Speaks [text] with the realtime voice, or with Android's voice when the realtime
      * one can't start within 3 s. After such a failure the session stays on Android's
-     * voice so the two don't alternate.
+     * voice so the two don't alternate. [cache]: a fixed phrase whose audio is kept on
+     * the phone after its first playback; once kept it plays even without the cloud voice.
      */
-    private suspend fun speak(text: String) {
+    private suspend fun speak(text: String, cache: Boolean = false) {
         if (!secureStore.voiceResponseEnabled || text.isBlank()) return
         val budgetMs = (SPEAK_BASE_MS + text.length * SPEAK_PER_CHAR_MS).coerceAtMost(SPEAK_MAX_MS)
         VoiceActivity.set(VoiceActivity.Phase.SPEAKING)
@@ -808,7 +821,12 @@ class AssistantForegroundService : Service() {
                 runCatching { androidTts.stop() }
             }
             try {
-                val outcome = if (cloudTtsUsable()) realtimeTts.speak(text) else RealtimeTts.Outcome.FAILED
+                val forcedAndroid = BuildConfig.DEBUG && debugTtsMode == SPEECH_MODE_ANDROID
+                val outcome = if (cloudTtsUsable() || (cache && !forcedAndroid && realtimeTts.hasCached(text))) {
+                    realtimeTts.speak(text, cache)
+                } else {
+                    RealtimeTts.Outcome.FAILED
+                }
                 if (outcome == RealtimeTts.Outcome.FAILED && !timedOut.get() && !answerInterrupted) {
                     if (!ttsOnDevice && cloudTtsUsable()) {
                         ttsOnDevice = true
@@ -826,8 +844,8 @@ class AssistantForegroundService : Service() {
         }
     }
 
-    private fun speakAsync(text: String) {
-        phraseJob = serviceScope.launch { speak(text) }
+    private fun speakAsync(text: String, cache: Boolean = false) {
+        phraseJob = serviceScope.launch { speak(text, cache) }
     }
 
     /** Lets an in-flight status phrase finish before audible/disruptive steps. */
@@ -897,7 +915,21 @@ class AssistantForegroundService : Service() {
                     listener.cancel()
                     return@coroutineScope Spoken(answerInterrupted, null)
                 }
-                val heard = (listener.await() as? SttResult.Final)?.text?.takeIf { it.isNotBlank() }
+                // The voice is already cut: a failed listen must not end the session,
+                // the main loop then simply listens again
+                val result = try {
+                    listener.await()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "barge-in listen failed", e)
+                    DiagLog.event("Speech", "barge-in listen failed ${DiagLog.describe(e)}")
+                    null
+                }
+                if (result != null && result !is SttResult.Final) {
+                    DiagLog.event("Speech", "barge-in listen ended ${result.javaClass.simpleName}")
+                }
+                val heard = (result as? SttResult.Final)?.text?.takeIf { it.isNotBlank() }
                 if (heard == null) listenEnded(null)
                 Spoken(true, heard)
             }
@@ -1042,6 +1074,8 @@ class AssistantForegroundService : Service() {
     private suspend fun handleError(message: String) {
         stopWaitingTone()
         hadError = true
+        // Error strings come from code and HTTP status lines, cut short to keep content out
+        DiagLog.event("Session", "error shown: ${message.take(120)}")
         earcons.play(Earcons.Sound.ERROR)
         Haptics.error(this)
         val detail = "Bir sorun oluştu: $message"
@@ -1050,7 +1084,7 @@ class AssistantForegroundService : Service() {
         } else {
             updateNotification(detail.take(240))
         }
-        speakAsync("Üzgünüm, bir sorun oluştu.")
+        speakAsync("Üzgünüm, bir sorun oluştu.", cache = true)
     }
 
     // ==================================================================
@@ -1168,7 +1202,7 @@ class AssistantForegroundService : Service() {
     private fun computeStatusText(): String {
         val missing = mutableListOf<String>()
         if (!secureStore.hasOpenAiKey()) missing.add("OpenAI anahtarı (derleme)")
-        if (!secureStore.hasDeepSeekKey()) missing.add("DeepSeek anahtarı (derleme)")
+        if (!secureStore.hasLlmKey()) missing.add("Meta veya DeepSeek anahtarı (derleme)")
         if (!PermissionsHelper.hasMicrophone(this)) missing.add("mikrofon izni")
         if (!PermissionsHelper.hasOverlay(this)) missing.add("ekran üstü izni")
         if (!PermissionsHelper.isAccessibilityEnabled(this)) {

@@ -7,8 +7,8 @@ import com.deepassist.util.PermissionsHelper
 import com.deepassist.camera.LastPhoto
 import com.deepassist.data.ToolProperty
 import com.deepassist.data.ToolResult
-import com.deepassist.llm.DeepSeekClient
-import com.deepassist.llm.DeepSeekHttpException
+import com.deepassist.llm.LlmClient
+import com.deepassist.llm.ChatHttpException
 import com.deepassist.speech.Earcons
 import com.google.gson.JsonObject
 import java.io.IOException
@@ -17,7 +17,7 @@ import java.io.IOException
  * "Gözüm ol": takes a photo with the back camera and has deepseek-flash
  * describe it for a blind user. The answer is spoken as is.
  */
-class CameraLookTool(private val deepSeek: DeepSeekClient) : Tool() {
+class CameraLookTool(private val llm: LlmClient) : Tool() {
 
     override val name = "look_with_camera"
     override val description =
@@ -93,7 +93,7 @@ class CameraLookTool(private val deepSeek: DeepSeekClient) : Tool() {
                 }
             }
             val image = jpeg ?: return spoken(false, "Bakacak bir fotoğraf bulamadım, tekrar dener misin?")
-            val result = deepSeek.describeImage(
+            val result = llm.describeImage(
                 system = SYSTEM_PROMPT,
                 question = "Görev: ${modeHint(mode)}\nKullanıcının sorusu: $question$qualityNote",
                 jpeg = image
@@ -103,7 +103,7 @@ class CameraLookTool(private val deepSeek: DeepSeekClient) : Tool() {
                 onFailure = { e ->
                     spoken(
                         false,
-                        if (e is DeepSeekHttpException) "Fotoğrafı yorumlayamadım, servis şu an cevap vermiyor."
+                        if (e is ChatHttpException) "Fotoğrafı yorumlayamadım, servis şu an cevap vermiyor."
                         else if (e is IOException) "İnternete bağlanamadım, fotoğrafı yorumlayamadım."
                         else "Fotoğrafı yorumlayamadım."
                     )

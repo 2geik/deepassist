@@ -7,7 +7,7 @@ import com.deepassist.agent.ScreenCapture
 import com.deepassist.agent.ScreenReader
 import com.deepassist.data.ToolProperty
 import com.deepassist.data.ToolResult
-import com.deepassist.llm.DeepSeekClient
+import com.deepassist.llm.LlmClient
 import com.deepassist.service.AccessibilitySvc
 import com.google.gson.JsonObject
 
@@ -16,7 +16,7 @@ import com.google.gson.JsonObject
  * screen goes to the main model as text; a screen without structure (web
  * pages, images, games) is described from a screenshot that is never stored.
  */
-class ReadScreenTool(private val deepSeek: DeepSeekClient) : Tool() {
+class ReadScreenTool(private val llm: LlmClient) : Tool() {
 
     override val name = "read_screen"
     override val description =
@@ -60,7 +60,7 @@ class ReadScreenTool(private val deepSeek: DeepSeekClient) : Tool() {
                     else -> ToolResult(true, "EKRAN İÇERİĞİ (görüntü alınamadı, bulunanlar):\n" + screen.describe())
                 }
                 is ScreenCapture.Result.Image -> shot.image.use { image ->
-                    deepSeek.describeImage(
+                    llm.describeImage(
                         system = SCREEN_PROMPT,
                         question = "Kullanıcının sorusu: $question\n\nEkrandaki öğeler (numaralar sadece senin için):\n${screen.describe()}",
                         jpeg = image.bytes

@@ -1,6 +1,6 @@
 package com.deepassist.data
 
-// ---- Chat / function-calling models (DeepSeek, OpenAI-compatible) ----
+// ---- Chat / function-calling models (Muse Ember, DeepSeek: OpenAI-compatible) ----
 
 data class Message(
     val role: String,
@@ -54,7 +54,7 @@ data class ToolResult(
     val error: String? = null,
     /**
      * The result already is the spoken answer (a camera description, the screen
-     * agent's summary): speak it as is instead of sending it back to DeepSeek.
+     * agent's summary): speak it as is instead of sending it back to the LLM.
      * On failure [error] is spoken, so it must be a natural Turkish sentence.
      */
     val speakDirectly: Boolean = false
@@ -102,7 +102,7 @@ data class CallLogEntry(
     val duration: Long
 )
 
-// ---- DeepSeek SSE streaming models ----
+// ---- Chat completions SSE streaming models ----
 
 data class StreamDelta(
     val content: String?,

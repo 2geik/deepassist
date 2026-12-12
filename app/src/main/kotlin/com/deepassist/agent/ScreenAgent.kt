@@ -3,7 +3,7 @@ package com.deepassist.agent
 import android.accessibilityservice.AccessibilityService
 import android.content.Context
 import android.util.Log
-import com.deepassist.llm.DeepSeekClient
+import com.deepassist.llm.LlmClient
 import com.deepassist.util.AppLauncher
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
@@ -24,7 +24,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 class ScreenAgent(
     private val context: Context,
     private val service: AccessibilityService,
-    private val deepSeek: DeepSeekClient,
+    private val llm: LlmClient,
     private val say: suspend (String) -> Unit,
     private val ask: suspend (String) -> String?,
     private val tick: () -> Unit
@@ -73,7 +73,7 @@ class ScreenAgent(
             wantScreenshot = false
             val image = (shot as? ScreenCapture.Result.Image)?.image
             val reply = image.use {
-                deepSeek.completeJson(
+                llm.completeJson(
                     system = SYSTEM_PROMPT,
                     user = stepMessage(goal, hint, step, screen, withImage = image != null,
                         secure = (shot as? ScreenCapture.Result.Failed)?.reason == ScreenCapture.Reason.SECURE),

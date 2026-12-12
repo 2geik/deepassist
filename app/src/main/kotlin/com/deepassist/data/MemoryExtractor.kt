@@ -2,7 +2,7 @@ package com.deepassist.data
 
 import android.content.Context
 import android.util.Log
-import com.deepassist.llm.DeepSeekClient
+import com.deepassist.llm.LlmClient
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import kotlinx.coroutines.sync.Mutex
@@ -10,10 +10,10 @@ import kotlinx.coroutines.sync.withLock
 
 /**
  * Keeps the long-term memory current without the user asking: after each session
- * the transcript goes to DeepSeek, which returns facts to add, merge or drop. Doing
+ * the transcript goes to the LLM, which returns facts to add, merge or drop. Doing
  * it after the session keeps save_memory round-trips out of the conversation.
  */
-class MemoryExtractor(context: Context, private val deepSeek: DeepSeekClient) {
+class MemoryExtractor(context: Context, private val llm: LlmClient) {
 
     private val appContext = context.applicationContext
     private val mutex = Mutex()
@@ -36,7 +36,7 @@ class MemoryExtractor(context: Context, private val deepSeek: DeepSeekClient) {
             (if (m.role == "user") "Kullanıcı: " else "Asistan: ") + m.text.take(500)
         }.takeLast(MAX_TRANSCRIPT_CHARS)
 
-        val reply = deepSeek.complete(
+        val reply = llm.complete(
             listOf(
                 Message(role = "system", content = INSTRUCTIONS),
                 Message(role = "user", content = "MEVCUT HAFIZA:\n$memory\n\nKONUŞMA:\n$transcript")

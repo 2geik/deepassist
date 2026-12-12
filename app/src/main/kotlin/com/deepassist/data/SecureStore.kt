@@ -30,7 +30,7 @@ class SecureStore(context: Context) {
 
     val tavilyApiKey: String get() = BuildConfig.TAVILY_API_KEY
 
-    /** Meta Model API key (Muse Voice Transcribe, speech-to-text). */
+    /** Meta Model API key (Muse Voice Transcribe speech-to-text, Muse Ember answers). */
     val metaApiKey: String get() = BuildConfig.META_API_KEY
 
     /** Reading documents with the camera first guides the hand ("biraz sola çevir"). */
@@ -45,6 +45,9 @@ class SecureStore(context: Context) {
     fun hasOpenAiKey(): Boolean = openAiApiKey.isNotBlank()
 
     fun hasDeepSeekKey(): Boolean = deepseekApiKey.isNotBlank()
+
+    /** Muse Ember (Meta key) answers, DeepSeek is its backup: either one is enough. */
+    fun hasLlmKey(): Boolean = hasMetaKey() || hasDeepSeekKey()
 
     fun hasMetaKey(): Boolean = metaApiKey.isNotBlank()
 
