@@ -5,8 +5,8 @@ import java.security.MessageDigest
 
 /**
  * Keeps the audio of fixed phrases ("Mesajlara bakıyorum...", "Seni anlayamadım...")
- * on the phone, so the realtime voice produces each one once and later plays it
- * for free, with no network wait. The key includes [voiceKey] (model, voice, speed),
+ * on the phone, so the voice model makes each one once and later it plays at once
+ * without running the model. The key includes [voiceKey] (model, version, rate),
  * so changing the voice makes the old files unused; the oldest are removed past
  * [maxEntries].
  */

@@ -12,8 +12,9 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * Free, on-device TTS (android.speech.tts.TextToSpeech) — the fallback when
- * OpenAI TTS is unavailable. Forces Turkish and suspends the caller until
+ * Android's own TTS (android.speech.tts.TextToSpeech) — the fallback when EMA
+ * can't speak (model not loaded, a runtime error) and the voice for text that
+ * isn't Turkish. Forces Turkish and suspends the caller until
  * playback of the utterance finishes (or fails).
  *
  * Every utterance is tracked by id so each caller resumes exactly once —

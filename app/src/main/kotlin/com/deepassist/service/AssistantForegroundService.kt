@@ -38,7 +38,7 @@ import com.deepassist.speech.Earcons
 import com.deepassist.speech.EchoFilter
 import com.deepassist.speech.AndroidStt
 import com.deepassist.speech.MetaStt
-import com.deepassist.speech.RealtimeTts
+import com.deepassist.speech.EmaTts
 import com.deepassist.speech.SttResult
 import com.deepassist.agent.ScreenAgent
 import com.deepassist.camera.LastPhoto
@@ -46,6 +46,7 @@ import com.deepassist.tools.EndConversationTool
 import com.deepassist.tools.ScreenUnlock
 import com.deepassist.tools.Tool
 import com.deepassist.tools.ToolRegistry
+import com.deepassist.util.CreditWatch
 import com.deepassist.util.DiagLog
 import com.deepassist.util.Net
 import com.deepassist.util.Haptics
@@ -70,7 +71,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * Central orchestrator — cascaded STT (Meta realtime) → LLM (Muse Ember, DeepSeek as backup) → TTS (OpenAI realtime).
+ * Central orchestrator — cascaded STT (Meta realtime) → LLM (Muse Ember, DeepSeek as backup) → TTS (EMA Lightning on the phone).
  *
  * Flow (per turn):
  *   transcribe() → LLM streamChat() → (tool calls? execute,
@@ -93,8 +94,8 @@ class AssistantForegroundService : Service() {
 
     private lateinit var llm: LlmClient
     private lateinit var memoryExtractor: MemoryExtractor
-    // TTS: OpenAI gpt-realtime-2.1-mini (one session per assistant session), Android TTS as fallback
-    private lateinit var realtimeTts: RealtimeTts
+    // TTS: EMA Lightning on the phone (Turkish), Android TTS for other languages and as fallback
+    private lateinit var emaTts: EmaTts
     private lateinit var androidTts: AndroidTts
     private lateinit var earcons: Earcons
 
@@ -107,7 +108,11 @@ class AssistantForegroundService : Service() {
     @Volatile private var sttOnDevice = false
     @Volatile private var ttsOnDevice = false
     @Volatile private var metaDownUntil = 0L
-    @Volatile private var cloudTtsDownUntil = 0L
+    @Volatile private var emaDownUntil = 0L
+
+    /** Paid accounts that reported running out of credit and are still to be told out loud. */
+    private val creditPending: MutableSet<CreditWatch.Account> =
+        java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap())
 
     /** The "listening ended" chime of the current listen already played. */
     @Volatile private var listenEndPlayed = false
@@ -126,7 +131,6 @@ class AssistantForegroundService : Service() {
     @Volatile private var pendingListenJob: Job? = null
     @Volatile private var lastFgsType = -1
     @Volatile private var phraseJob: Job? = null
-    @Volatile private var ttsCloseJob: Job? = null
     @Volatile private var waitingJob: Job? = null
     @Volatile private var waitingPaused = false
     private var screenOffReceiver: BroadcastReceiver? = null
@@ -149,6 +153,9 @@ class AssistantForegroundService : Service() {
     override fun onCreate() {
         super.onCreate()
         DiagLog.event("Service", "onCreate")
+        CreditWatch.listener = { account ->
+            if (creditPending.add(account)) DiagLog.event("Session", "credit out: $account")
+        }
         // The phone's DNS can take 30 s: resolve the API hosts before they are needed
         Net.prefetch(*Net.API_HOSTS)
         createNotificationChannel()
@@ -164,7 +171,8 @@ class AssistantForegroundService : Service() {
             fallbackKey = { secureStore.deepseekApiKey }
         )
         memoryExtractor = MemoryExtractor(this, llm)
-        realtimeTts = RealtimeTts({ secureStore.openAiApiKey }, java.io.File(cacheDir, "tts_phrases"))
+        emaTts = EmaTts(applicationContext, java.io.File(cacheDir, "tts_phrases_ema"))
+        emaTts.warmUp() // the model takes about 3 s to load; keep it for the life of the service
         androidTts = AndroidTts(this)
         earcons = Earcons(this)
         metaStt = MetaStt { secureStore.metaApiKey }
@@ -280,9 +288,7 @@ class AssistantForegroundService : Service() {
                 sttOnDevice = false
                 ttsOnDevice = false
                 Net.prefetch(*Net.API_HOSTS)
-                // Connecting the voice takes ~1.5 s; do it while the user talks
-                ttsCloseJob?.cancel()
-                if (cloudTtsUsable()) realtimeTts.warmUp()
+                emaTts.warmUp() // a no-op once loaded
                 val resumeRecord = resumeChatId?.let { chatHistory.load(it) }
                 val resumeTranscript = resumeRecord?.let { rec ->
                     rec.messages.takeLast(30).joinToString("\n") {
@@ -368,6 +374,8 @@ class AssistantForegroundService : Service() {
                         sessionEnded = true
                         break // conversation over (farewell or error)
                     }
+                    // The answer came from a backup: say which account ran out of credit
+                    speakCreditWarnings()
                     // A bare "teşekkürler" closes the conversation once the reply is spoken,
                     // whether or not the model chose to call end_conversation
                     if (isThanksOnly(text)) {
@@ -407,12 +415,6 @@ class AssistantForegroundService : Service() {
                     VoiceActivity.set(VoiceActivity.Phase.IDLE)
                     LastPhoto.clear()
                     currentChatId = null
-                    // Keep the voice session for a quick next request; close it when idle
-                    ttsCloseJob?.cancel()
-                    ttsCloseJob = serviceScope.launch {
-                        delay(TTS_IDLE_CLOSE_MS)
-                        realtimeTts.close()
-                    }
                     if (!hadError) updateNotification(computeStatusText())
                     hadError = false
                 }
@@ -472,9 +474,8 @@ class AssistantForegroundService : Service() {
             SystemClock.elapsedRealtime() >= metaDownUntil &&
             !(BuildConfig.DEBUG && debugSttMode == SPEECH_MODE_ANDROID)
 
-    private fun cloudTtsUsable(): Boolean =
-        secureStore.hasOpenAiKey() && !ttsOnDevice &&
-            SystemClock.elapsedRealtime() >= cloudTtsDownUntil &&
+    private fun emaUsable(): Boolean =
+        !ttsOnDevice && SystemClock.elapsedRealtime() >= emaDownUntil &&
             !(BuildConfig.DEBUG && debugTtsMode == SPEECH_MODE_ANDROID)
 
     /**
@@ -800,10 +801,10 @@ class AssistantForegroundService : Service() {
     // ==================================================================
 
     /**
-     * Speaks [text] with the realtime voice, or with Android's voice when the realtime
-     * one can't start within 3 s. After such a failure the session stays on Android's
-     * voice so the two don't alternate. [cache]: a fixed phrase whose audio is kept on
-     * the phone after its first playback; once kept it plays even without the cloud voice.
+     * Speaks [text] with EMA, or with Android's voice when EMA can't (model not loaded, a
+     * runtime error). After such a failure the session stays on Android's voice so the two
+     * don't alternate. Text that isn't Turkish is read by Android's voice without that hold.
+     * [cache]: a fixed phrase whose audio is kept on the phone after its first playback.
      */
     private suspend fun speak(text: String, cache: Boolean = false) {
         if (!secureStore.voiceResponseEnabled || text.isBlank()) return
@@ -811,26 +812,28 @@ class AssistantForegroundService : Service() {
         VoiceActivity.set(VoiceActivity.Phase.SPEAKING)
         coroutineScope {
             val timedOut = AtomicBoolean(false)
-            // A TTS engine can silently drop an utterance or stall on the network;
+            // A TTS engine can silently drop an utterance or stall;
             // stopping playback unblocks both engines so the session moves on.
             val watchdog = launch {
                 delay(budgetMs)
                 timedOut.set(true)
                 Log.w(TAG, "speak watchdog fired after ${budgetMs}ms")
-                runCatching { realtimeTts.stop() }
+                runCatching { emaTts.stop() }
                 runCatching { androidTts.stop() }
             }
             try {
                 val forcedAndroid = BuildConfig.DEBUG && debugTtsMode == SPEECH_MODE_ANDROID
-                val outcome = if (cloudTtsUsable() || (cache && !forcedAndroid && realtimeTts.hasCached(text))) {
-                    realtimeTts.speak(text, cache)
+                val outcome = if (emaUsable() || (cache && !forcedAndroid && emaTts.hasCached(text))) {
+                    emaTts.speak(text, cache)
                 } else {
-                    RealtimeTts.Outcome.FAILED
+                    EmaTts.Outcome.FAILED
                 }
-                if (outcome == RealtimeTts.Outcome.FAILED && !timedOut.get() && !answerInterrupted) {
-                    if (!ttsOnDevice && cloudTtsUsable()) {
+                if (outcome == EmaTts.Outcome.NOT_TURKISH && !timedOut.get() && !answerInterrupted) {
+                    androidTts.speak(text)
+                } else if (outcome == EmaTts.Outcome.FAILED && !timedOut.get() && !answerInterrupted) {
+                    if (!ttsOnDevice && emaUsable()) {
                         ttsOnDevice = true
-                        cloudTtsDownUntil = SystemClock.elapsedRealtime() + FALLBACK_HOLD_MS
+                        emaDownUntil = SystemClock.elapsedRealtime() + FALLBACK_HOLD_MS
                         DiagLog.event("Speech", "TTS fallback android")
                     }
                     androidTts.speak(text)
@@ -970,7 +973,7 @@ class AssistantForegroundService : Service() {
     }
 
     private fun stopVoices() {
-        runCatching { realtimeTts.stop() }
+        runCatching { emaTts.stop() }
         runCatching { androidTts.stop() }
     }
 
@@ -1029,7 +1032,7 @@ class AssistantForegroundService : Service() {
         // The answer listener runs outside the session job; it must not keep the mic
         pendingListenJob?.cancel()
         pendingListenJob = null
-        runCatching { realtimeTts.stop() }
+        runCatching { emaTts.stop() }
         runCatching { androidTts.stop() }
         listening.set(false)
         processing.set(false)
@@ -1078,13 +1081,43 @@ class AssistantForegroundService : Service() {
         DiagLog.event("Session", "error shown: ${message.take(120)}")
         earcons.play(Earcons.Sound.ERROR)
         Haptics.error(this)
-        val detail = "Bir sorun oluştu: $message"
+        // No language model has credit left: say that, not a generic error
+        val noCredit = llmOutOfCredit()
+        if (noCredit) creditPending.clear()
+        val detail = if (noCredit) CreditWatch.NO_ANSWER else "Bir sorun oluştu: $message"
         if (PermissionsHelper.hasOverlay(this)) {
             OverlayService.showMessage(this, detail)
         } else {
             updateNotification(detail.take(240))
         }
-        speakAsync("Üzgünüm, bir sorun oluştu.", cache = true)
+        speakAsync(if (noCredit) CreditWatch.NO_ANSWER else "Üzgünüm, bir sorun oluştu.", cache = true)
+    }
+
+    /** Both language models are out: no credit lately, or no key at all (at least one reported). */
+    private fun llmOutOfCredit(): Boolean {
+        val museOut = CreditWatch.isOut(CreditWatch.Account.META)
+        val deepSeekOut = CreditWatch.isOut(CreditWatch.Account.DEEPSEEK)
+        return (museOut || deepSeekOut) &&
+            (museOut || !secureStore.hasMetaKey()) && (deepSeekOut || !secureStore.hasDeepSeekKey())
+    }
+
+    /**
+     * Tells the user, once every [CreditWatch.WARN_EVERY_MS] per account, that a paid account ran
+     * out of credit and the assistant is going on with a backup.
+     */
+    private suspend fun speakCreditWarnings() {
+        if (creditPending.isEmpty()) return
+        val prefs = getSharedPreferences("credit_warnings", MODE_PRIVATE)
+        for (account in creditPending.toList()) {
+            creditPending.remove(account)
+            val key = "warned_${account.name}"
+            if (!CreditWatch.warningDue(prefs.getLong(key, 0L))) continue
+            prefs.edit().putLong(key, System.currentTimeMillis()).apply()
+            val warning = CreditWatch.warning(account)
+            DiagLog.event("Session", "credit warning spoken: $account")
+            overlayAssistant(warning)
+            speak(warning, cache = true)
+        }
     }
 
     // ==================================================================
@@ -1104,7 +1137,7 @@ class AssistantForegroundService : Service() {
                     }
                     AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                         // Temporary loss (notification sound, navigation prompt)
-                        runCatching { realtimeTts.stop() }
+                        runCatching { emaTts.stop() }
                         runCatching { androidTts.stop() }
                     }
                     else -> Unit
@@ -1201,7 +1234,6 @@ class AssistantForegroundService : Service() {
 
     private fun computeStatusText(): String {
         val missing = mutableListOf<String>()
-        if (!secureStore.hasOpenAiKey()) missing.add("OpenAI anahtarı (derleme)")
         if (!secureStore.hasLlmKey()) missing.add("Meta veya DeepSeek anahtarı (derleme)")
         if (!PermissionsHelper.hasMicrophone(this)) missing.add("mikrofon izni")
         if (!PermissionsHelper.hasOverlay(this)) missing.add("ekran üstü izni")
@@ -1337,14 +1369,14 @@ class AssistantForegroundService : Service() {
 
     override fun onDestroy() {
         DiagLog.event("Service", "onDestroy")
+        CreditWatch.listener = null
         AccessibilitySvc.onPowerKeyDetected = null
         AccessibilitySvc.onStateChanged = null
         screenOffReceiver?.let { runCatching { unregisterReceiver(it) } }
         screenOffReceiver = null
         pendingQuestion?.let { if (it.isActive) it.cancel() }
         pendingQuestion = null
-        runCatching { realtimeTts.stop() }
-        runCatching { realtimeTts.close() }
+        runCatching { emaTts.stop() }
         runCatching { androidTts.stop() }
         runCatching { androidTts.shutdown() }
         earcons.release()
@@ -1421,11 +1453,9 @@ class AssistantForegroundService : Service() {
         private const val MAX_TOOL_ROUNDS = 6
         private const val MAX_CONVERSATION_TURNS = 50
         private const val ASK_USER_TIMEOUT_MS = 30_000L
-        /** After a cloud STT/TTS failure, the next sessions start on Android's for this long. */
+        /** After a Meta STT / EMA failure, the next sessions start on Android's for this long. */
         private const val FALLBACK_HOLD_MS = 2 * 60 * 1000L
 
-        /** The realtime voice session stays open this long after a session ends. */
-        private const val TTS_IDLE_CLOSE_MS = 3 * 60 * 1000L
         private const val PREVIOUS_SESSION_JOIN_MS = 2_000L
         /** Answers shorter than this are not listened over (barge-in). */
         private const val BARGE_IN_MIN_CHARS = 60

@@ -1,6 +1,7 @@
 package com.deepassist.llm
 
 import android.os.SystemClock
+import com.deepassist.util.CreditWatch
 import com.deepassist.util.DiagLog
 import com.deepassist.util.Net.forApi
 import com.deepassist.data.CompletionResponse
@@ -70,6 +71,8 @@ class ChatProvider(
     val name: String,
     val endpoint: String,
     val model: String,
+    /** The paid account behind it, told to [CreditWatch] when it runs out of credit. */
+    val account: CreditWatch.Account,
     val chatExtras: (List<Message>) -> Map<String, Any> = { emptyMap() },
     val rawExtras: Map<String, Any> = emptyMap()
 ) {
@@ -77,6 +80,7 @@ class ChatProvider(
         /** Meta Muse Ember 1.1 on the Meta Model API (same key as Meta STT). */
         val MUSE = ChatProvider(
             name = "muse",
+            account = CreditWatch.Account.META,
             endpoint = "https://api.meta.ai/v1/chat/completions",
             model = "muse-ember-1.1",
             // Low reasoning keeps a voice turn fast; one-shot calls need none
@@ -86,6 +90,7 @@ class ChatProvider(
 
         val DEEPSEEK = ChatProvider(
             name = "deepseek",
+            account = CreditWatch.Account.DEEPSEEK,
             endpoint = "https://api.deepseek.com/chat/completions",
             model = "deepseek-flash",
             // deepseek-flash thinks by default and answers HTTP 400 to a tool-call message
@@ -152,7 +157,7 @@ class ChatApiClient(val provider: ChatProvider, private val apiKeyProvider: () -
                         } catch (e: Exception) {
                             null
                         }
-                        DiagLog.event("Net", "${provider.name} HTTP ${resp.code}")
+                        httpFailed(resp.code, detail)
                         emit(StreamEvent(error = "${provider.name} API hatası (HTTP ${resp.code}). ${detail.orEmpty()}"))
                         return@use
                     }
@@ -259,8 +264,9 @@ class ChatApiClient(val provider: ChatProvider, private val apiKeyProvider: () -
                 val request = buildRequest(apiKey, messages, tools, stream = false)
                 client.newCall(request).execute().use { resp ->
                     if (!resp.isSuccessful) {
-                        Log.w(TAG, "${provider.name} complete HTTP ${resp.code}: ${resp.body?.string()?.take(300)}")
-                        DiagLog.event("Net", "${provider.name} HTTP ${resp.code}")
+                        val detail = runCatching { resp.body?.string()?.take(300) }.getOrNull()
+                        Log.w(TAG, "${provider.name} complete HTTP ${resp.code}: $detail")
+                        httpFailed(resp.code, detail)
                         return@withContext null
                     }
                     val body = resp.body?.string() ?: return@withContext null
@@ -337,7 +343,7 @@ class ChatApiClient(val provider: ChatProvider, private val apiKeyProvider: () -
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
                     Log.w(TAG, "${provider.name} rawCompletion HTTP ${resp.code}: ${body.take(300)}")
-                    DiagLog.event("Net", "${provider.name} HTTP ${resp.code}")
+                    httpFailed(resp.code, body.take(300))
                     return@withContext Result.failure(ChatHttpException(provider.name, resp.code))
                 }
                 val content = JsonParser.parseString(body).asJsonObject
@@ -352,6 +358,13 @@ class ChatApiClient(val provider: ChatProvider, private val apiKeyProvider: () -
             Log.w(TAG, "${provider.name} rawCompletion failed: ${e.javaClass.simpleName} ${e.message}")
             Result.failure(e)
         }
+    }
+
+    /** Logs an HTTP error and tells [CreditWatch] when it means the account ran out of credit. */
+    private fun httpFailed(code: Int, body: String?) {
+        val credit = CreditWatch.looksLikeCredit(code, body)
+        DiagLog.event("Net", "${provider.name} HTTP $code${if (credit) " (credit)" else ""}")
+        if (credit) CreditWatch.report(provider.account)
     }
 
     private fun textPart(text: String): Map<String, Any> = mapOf("type" to "text", "text" to text)

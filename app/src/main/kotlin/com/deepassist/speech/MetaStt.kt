@@ -4,6 +4,7 @@ import com.deepassist.util.receiveCatchingOrNull
 import com.deepassist.util.Net.forApi
 import android.os.SystemClock
 import com.deepassist.service.VoiceActivity
+import com.deepassist.util.CreditWatch
 import com.deepassist.util.DiagLog
 import com.google.gson.Gson
 import com.google.gson.JsonObject
@@ -102,6 +103,10 @@ class MetaStt(private val apiKeyProvider: () -> String) {
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     closeNote.compareAndSet(null, t.javaClass.simpleName + (response?.code?.let { " HTTP $it" } ?: ""))
+                    if (response != null) {
+                        val detail = runCatching { response.peekBody(300).string() }.getOrNull()
+                        if (CreditWatch.looksLikeCredit(response.code, detail)) CreditWatch.report(CreditWatch.Account.META)
+                    }
                     events.close()
                 }
             })
@@ -254,6 +259,11 @@ class MetaStt(private val apiKeyProvider: () -> String) {
                                         .mapNotNull { obj.get(it)?.takeIf { e -> e.isJsonPrimitive }?.asString }
                                         .joinToString("/")
                                     DiagLog.event("Speech", "Meta STT error ${code.ifBlank { "?" }}")
+                                    // The message is checked for billing words but never logged
+                                    val message = listOf("errorMessage", "message")
+                                        .mapNotNull { obj.get(it)?.takeIf { e -> e.isJsonPrimitive }?.asString }
+                                        .joinToString(" ")
+                                    if (CreditWatch.looksLikeCredit(null, "$code $message")) CreditWatch.report(CreditWatch.Account.META)
                                     if (endSentAt == 0L && completeAt == 0L) {
                                         result = SttResult.Unavailable(heardSpeech)
                                     }

@@ -37,10 +37,6 @@ android {
             envBuildConfigString("DEEPSEEK_API_KEY")
         )
         buildConfigField(
-            "String", "OPENAI_API_KEY",
-            envBuildConfigString("OPENAI_API_KEY")
-        )
-        buildConfigField(
             "String", "TAVILY_API_KEY",
             envBuildConfigString("TAVILY_API_KEY")
         )
@@ -63,6 +59,11 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    androidResources {
+        // EMA's ONNX models are copied out of the APK once and memory-mapped from there
+        noCompress += "onnx"
     }
 
     testOptions {
@@ -91,6 +92,7 @@ dependencies {
     implementation("com.google.mlkit:text-recognition:16.0.1")
     debugImplementation("androidx.compose.ui:ui-tooling")
 
+
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.activity:activity-compose:1.13.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.10.0")
@@ -100,5 +102,7 @@ dependencies {
     implementation("com.google.code.gson:gson:2.14.0")
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
 
+    // EMA Lightning, the on-device Turkish voice (speech/EmaTts.kt)
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
     testImplementation("junit:junit:4.13.2")
 }

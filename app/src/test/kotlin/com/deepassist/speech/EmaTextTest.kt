@@ -1,0 +1,100 @@
+package com.deepassist.speech
+
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class EmaTextTest {
+
+    @Test
+    fun numbersInWords() {
+        assertEquals("sıfır", EmaText.number(0))
+        assertEquals("on altı", EmaText.number(16))
+        assertEquals("yüz", EmaText.number(100))
+        assertEquals("iki yüz kırk üç", EmaText.number(243))
+        assertEquals("bin", EmaText.number(1000))
+        assertEquals("bin iki yüz elli", EmaText.number(1250))
+        assertEquals("iki bin yirmi altı", EmaText.number(2026))
+        assertEquals("bir milyon beş yüz bin", EmaText.number(1_500_000))
+        assertEquals("eksi beş", EmaText.number(-5))
+    }
+
+    @Test
+    fun writtenTextIsReadAloud() {
+        assertEquals("saat on altı otuz dört.", EmaText.spoken("Saat 16:32 değil, 16:34."
+            .replace("16:32 değil, ", "")))
+        assertEquals("yüzde on beş indirim", EmaText.spoken("%15 indirim"))
+        assertEquals("dolar kırk iki virgül on beş lira.", EmaText.spoken("Dolar 42,15 TL."))
+        assertEquals("nüfus bir milyon iki yüz elli bin.", EmaText.spoken("Nüfus 1.250.000."))
+        assertEquals("hava altı derece.", EmaText.spoken("Hava 6°C."))
+        assertEquals("üç virgül sıfır beş", EmaText.spoken("3,05"))
+        // The Turkish dotted/dotless i, accents and typography
+        assertEquals("istanbul'da ışıklar kanaatkar \"yanıyor\" - evet...", EmaText.spoken("İSTANBUL’da IŞIKLAR kanaatkâr “yanıyor” – evet…"))
+        // Symbols the model can't read become spaces, and spaces collapse
+        assertEquals("a b", EmaText.spoken("a * # b"))
+    }
+
+    @Test
+    fun pieceMatchesEmasOwnInput() {
+        // Reference values from ema_lightning's Engine.piece for the same text
+        val p = EmaText.piece("saat on altı otuz dört.", 0f)
+        assertArrayEquals(longArrayOf(35, 17, 17, 36, 2, 31, 30, 2, 17, 28, 36, 47, 2, 31, 36, 37, 42, 2, 20, 44, 34, 36, 12), p.ids)
+        assertArrayEquals(longArrayOf(0, 0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4), p.cw)
+        assertArrayEquals(longArrayOf(0, 0, 0, 0, 0, 5, 5, 5, 8, 8, 8, 8, 8, 13, 13, 13, 13, 13, 18, 18, 18, 18, 18), p.wstart)
+    }
+
+    @Test
+    fun spokenMatchesEmasFrontendForPlainText() {
+        val written = "Venüs Güneş'e Dünya'dan daha yakındır, bu yüzden bir yılı iki yüz yirmi beş Dünya günü sürer."
+        assertEquals(
+            "venüs güneş'e dünya'dan daha yakındır, bu yüzden bir yılı iki yüz yirmi beş dünya günü sürer.",
+            EmaText.spoken(written)
+        )
+    }
+
+    @Test
+    fun longTextIsCutAtSentencesWithAShortFirstPiece() {
+        val text = "Kıl keçisi dayanıklı bir ırktır. Beslemede esas, merada otlatma ile birlikte dönemine uygun ek yemdir. " +
+            "Gebelik, doğum sonrası ve aşım dönemlerinde besleme artırılmalıdır. Temiz su her zaman önünde olmalıdır. " +
+            "Yemler kuru ve küfsüz olmalı, yalama taşı da bulunmalıdır."
+        val pieces = EmaText.chunk(EmaText.spoken(text))
+        assertTrue(pieces.size >= 3)
+        assertTrue(pieces.first().first.length <= 90)
+        assertEquals("kıl keçisi dayanıklı bir ırktır.", pieces.first().first)
+        assertEquals(EmaText.SENTENCE_PAUSE, pieces.first().second)
+        pieces.forEach { (p, _) ->
+            assertTrue(p, p.length <= 181)
+            assertTrue(p, p.last() in ".!?")
+        }
+        assertEquals(0f, pieces.last().second)
+        // Nothing is lost or repeated
+        assertEquals(EmaText.spoken(text).replace(" ", ""), pieces.joinToString("") { it.first }.replace(" ", ""))
+    }
+
+    @Test
+    fun aPieceWithoutSentenceEndGetsOne() {
+        assertEquals(listOf("tamam." to 0f), EmaText.chunk("tamam"))
+        assertEquals(listOf("peki." to 0f), EmaText.chunk("peki,"))
+    }
+
+    @Test
+    fun englishIsNotTurkish() {
+        assertTrue(EmaText.isTurkish("Saat on altı otuz dört."))
+        assertTrue(EmaText.isTurkish("Tamam, hemen bakıyorum"))
+        assertTrue(EmaText.isTurkish("Merhaba Necati"))
+        assertFalse(EmaText.isTurkish("The weather is nice today and you can go out."))
+        assertFalse(EmaText.isTurkish("What is the capital of France?"))
+    }
+
+    @Test
+    fun timelineGivesEachWordItsFrames() {
+        // Two words: durations sum to 2.4 and 3.6 frames -> 2 and 4 frames
+        val cw = longArrayOf(0, 0, 0, 1, 1, 1)
+        val dur = floatArrayOf(0.8f, 0.8f, 0.8f, 1.2f, 1.2f, 1.2f)
+        val (fw, fp) = EmaText.timeline(cw, dur)
+        assertArrayEquals(longArrayOf(0, 0, 1, 1, 1, 1), fw)
+        assertArrayEquals(floatArrayOf(0f, 0.5f, 0f, 0.25f, 0.5f, 0.75f), fp, 1e-6f)
+    }
+}

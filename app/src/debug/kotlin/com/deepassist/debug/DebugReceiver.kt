@@ -25,7 +25,7 @@ import com.deepassist.util.DiagLog
  *   adb shell am broadcast -p com.deepassist -a com.deepassist.DEBUG_TTS --es mode android
  *
  * use Android's recognizer / voice (the fallbacks) until the process restarts;
- * "auto" goes back to Meta STT / OpenAI realtime TTS.
+ * "auto" goes back to Meta STT / EMA.
  */
 class DebugReceiver : BroadcastReceiver() {
 

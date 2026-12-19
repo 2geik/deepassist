@@ -24,8 +24,6 @@ class SecureStore(context: Context) {
         context.getSharedPreferences("deepassist_fallback", Context.MODE_PRIVATE)
     }
 
-    val openAiApiKey: String get() = BuildConfig.OPENAI_API_KEY
-
     val deepseekApiKey: String get() = BuildConfig.DEEPSEEK_API_KEY
 
     val tavilyApiKey: String get() = BuildConfig.TAVILY_API_KEY
@@ -41,8 +39,6 @@ class SecureStore(context: Context) {
     var voiceResponseEnabled: Boolean
         get() = prefs.getBoolean(KEY_VOICE_RESPONSE, true)
         set(value) = prefs.edit().putBoolean(KEY_VOICE_RESPONSE, value).apply()
-
-    fun hasOpenAiKey(): Boolean = openAiApiKey.isNotBlank()
 
     fun hasDeepSeekKey(): Boolean = deepseekApiKey.isNotBlank()
 
