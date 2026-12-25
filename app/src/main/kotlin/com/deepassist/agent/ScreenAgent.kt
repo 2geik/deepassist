@@ -33,15 +33,19 @@ class ScreenAgent(
     /** [declined]: the user said no to sending or paying — not a failure of the way taken. */
     data class Outcome(val success: Boolean, val spoken: String, val steps: List<String>, val declined: Boolean = false)
 
-    private val actions = ScreenActions(service)
+    private val overlay = TouchOverlay(service)
+    private val actions = ScreenActions(service, overlay)
+    private val loopGuard = LoopGuard()
     private val history = mutableListOf<String>()
 
     suspend fun run(goal: String, hint: String? = null): Outcome {
         running = true
         try {
+            overlay.attach()
             return withTimeoutOrNull(DEADLINE_MS) { loop(goal, hint) }
                 ?: Outcome(false, "Bu iş çok uzun sürdü, yarıda bıraktım.", history.toList())
         } finally {
+            overlay.detach()
             running = false
         }
     }
@@ -52,6 +56,7 @@ class ScreenAgent(
         var badReplies = 0
         var wantScreenshot = false
         var lastTyped: String? = null
+        var endReached: ScrollDirection? = null // the way that has nothing more, until another action
 
         for (step in 1..MAX_STEPS) {
             currentCoroutineContext().ensureActive()
@@ -69,7 +74,10 @@ class ScreenAgent(
                 return done(false, "Aynı ekranda takıldım, devam edemedim. Şu an ${screen.appName} açık.")
             }
 
-            val shot = if (screen.poor || wantScreenshot) ScreenCapture.take(service, screen.elements) else null
+            val shot = if (screen.poor || wantScreenshot) {
+                overlay.clear()
+                ScreenCapture.take(service, screen.elements)
+            } else null
             wantScreenshot = false
             val image = (shot as? ScreenCapture.Result.Image)?.image
             val reply = image.use {
@@ -91,8 +99,21 @@ class ScreenAgent(
                 continue
             }
             val action = decision.str("action")
-            Log.i(TAG, "step $step on ${screen.packageName}: $action ${decision.str("id")} ${decision.str("thought").take(120)}")
+            Log.i(TAG, "step $step on ${screen.packageName}: $action ${decision.str("id")} ${if (action == "scroll") decision.str("direction") + " " else ""}${decision.str("thought").take(120)}")
 
+            val repeatKey = repeatKey(action, decision)
+            when (if (repeatKey == null) LoopGuard.Verdict.OK else loopGuard.check(signature, repeatKey)) {
+                LoopGuard.Verdict.OK -> Unit
+                LoopGuard.Verdict.REPEATED -> {
+                    history += "$step. \"$action\" YAPILMADI: bu ekranda aynısını zaten iki kez denedin ve yine buraya döndün. Farklı bir yol dene ya da fail."
+                    sameScreen = 0 // give the other way a chance; the guard itself ends a run that keeps repeating
+                    continue
+                }
+                LoopGuard.Verdict.STUCK ->
+                    return done(false, "Aynı adımları tekrarlayıp duruyorum, bunu yapamadım. Şu an ${screen.appName} açık.")
+            }
+
+            if (action != "scroll") endReached = null
             when (action) {
                 "done" -> return done(true, decision.str("summary").ifBlank { "Tamamladım." })
                 "fail" -> return done(false, decision.str("summary").ifBlank { "Bunu yapamadım." })
@@ -188,10 +209,22 @@ class ScreenAgent(
                     history += "$step. Klavyeden onayla → ${if (ok) "yapıldı" else "yapılamadı"}"
                 }
                 "scroll" -> {
-                    val down = decision.str("direction") != "up"
-                    val ok = actions.scroll(screen, screen.find(decision.int("id")), down)
+                    val direction = ScrollDirection.from(decision.str("direction"))
+                    val ok = actions.scroll(screen, screen.find(decision.int("id")), direction)
                     tick()
-                    history += "$step. Kaydır ${if (down) "aşağı" else "yukarı"} → ${if (ok) "kaydırıldı" else "kaydırılamadı"}"
+                    PanelControl.awaitQuiet()
+                    // A swipe at the last page "succeeds" too; tell the model what really happened
+                    val moved = ok && ScreenReader.read(service)?.signature() != signature
+                    history += "$step. Kaydır ${direction.spoken} → " + when {
+                        moved -> "kaydırıldı"
+                        ok -> "ekran değişmedi: bu yönün sonundasın. Aradığın görünmüyorsa ters yöne kaydır"
+                        else -> "kaydırılamadı"
+                    }
+                    if (ok && !moved) endReached = direction
+                    // Without this the model turns back after one page and never sees the other end
+                    endReached?.takeIf { moved && it != direction }?.let {
+                        history += "Not: ${it.spoken} yönün sonu zaten görüldü. Bir şey arıyorsan bulana ya da bu yön de bitene kadar hep ${direction.spoken} devam et, geri dönme."
+                    }
                 }
                 "back" -> history += "$step. Geri → ${if (actions.back()) "yapıldı" else "yapılamadı"}"
                 "home" -> history += "$step. Ana ekran → ${if (actions.home()) "yapıldı" else "yapılamadı"}"
@@ -209,6 +242,16 @@ class ScreenAgent(
             if (step % 4 == 0) decision.str("say").takeIf { it.isNotBlank() }?.let { say(it) }
         }
         return done(false, "Çok fazla adım sürdü, yarıda bıraktım.")
+    }
+
+    /** What counts as "the same action again" for [LoopGuard]; null for actions that don't touch the phone. */
+    private fun repeatKey(action: String, decision: JsonObject): String? = when (action) {
+        "scroll" -> "scroll:" + ScrollDirection.from(decision.str("direction")).key
+        "tap", "submit" -> "$action:${decision.int("id")}"
+        "type" -> "type:${decision.int("id")}:${decision.str("text")}"
+        "open_app" -> "open_app:${decision.str("app").lowercase()}"
+        "back", "home", "notifications" -> action
+        else -> null
     }
 
     private fun done(success: Boolean, spoken: String) = Outcome(success, spoken, history.toList())
@@ -298,7 +341,7 @@ AKSİYONLAR:
 - tap: "id" numaralı öğeye dokun.
 - type: "id" numaralı yazı alanına "text" yaz (alanı değiştirir).
 - submit: klavyedeki ara/gönder/enter tuşu ("id": yazı alanı).
-- scroll: listeyi kaydır; "direction": "down" ya da "up", istersen "id" ile hangi liste.
+- scroll: ekranı ya da listeyi kaydır. "direction" görmek istediğin taraftır: "down" (aşağıdaki içerik), "up" (yukarıdaki), "right" (sağdaki sayfa, sonraki), "left" (soldaki sayfa, önceki). İstersen "id" ile hangi liste.
 - back, home, notifications: geri, ana ekran, bildirim paneli.
 - wait: ekran yükleniyorsa bekle.
 - look: liste yetersizse bir sonraki adımda ekran görüntüsüne bak.
@@ -314,6 +357,8 @@ KURALLAR:
 - Şifre yazma, güvenlik ve erişilebilirlik ayarlarını değiştirme, uygulama kaldırma, veri silme, sıfırlama, Wi-Fi'yi ya da mobil veriyi kapatma, uçak modunu açma YAPMA. Bunlar istenirse fail.
 - Başka bir uygulama izin isterse (konum, bildirim vb.) ask_user ile kullanıcıya sor.
 - Reklam veya açılır pencere çıkarsa kapat ve devam et.
+- Ana ekran sayfaları, galeri, tanıtım sayfaları ve yatay listeler "right"/"left" ile gezilir. Ana ekranda "down" uygulama çekmecesini açar; sayfa değiştirmek için kullanma. "Sayfa 1. Toplam sayfa: 3" gibi bir öğe hangi sayfada olduğunu gösterir.
+- Kullanıcı "iki kere kaydır" gibi sayı verdiyse ÖNCEKİ ADIMLAR'daki "kaydırıldı" satırlarını say; sayı tamamlanınca done de, fazladan kaydırma. "ekran değişmedi" yazıyorsa o yönde sayfa bitmiştir: o yönü tekrar deneme. Bir şey arıyorsan ters yöne kaydır (liste zaten sonda açılmış olabilir); sadece kaydırman istendiyse bunu summary'de söyle.
 - Aynı şeyi iki kez deneyip olmuyorsa farklı yol dene; üç denemede olmazsa fail.
 - done demeden önce hedefin gerçekten ekranda gerçekleştiğini gör (ör. mesaj sohbette görünüyor, ayar açık görünüyor). Göremiyorsan summary'de "emin değilim" de.
 - "say": kullanıcıyı bilgilendirmek için en fazla altı kelimelik durum (ör. "Ayarları açtım, ilerliyorum"); boş da olabilir.

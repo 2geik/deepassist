@@ -5,11 +5,13 @@ import android.accessibilityservice.GestureDescription
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.graphics.Path
+import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.view.accessibility.AccessibilityNodeInfo
 import kotlin.coroutines.resume
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -19,9 +21,11 @@ import kotlinx.coroutines.withTimeoutOrNull
  * when something overlaps it); a gesture at the element's centre otherwise.
  * Every function reports what really happened — the agent never assumes.
  */
-class ScreenActions(private val service: AccessibilityService) {
+class ScreenActions(private val service: AccessibilityService, private val overlay: TouchOverlay) {
 
     suspend fun tap(element: ScreenReader.Element): Boolean {
+        overlay.tap(element.bounds)
+        delay(SHOW_BEFORE_TAP_MS) // the tap often changes the screen; let the mark be seen on this one
         val node = element.node.also { runCatching { it.refresh() } }
         clickableSelfOrAncestor(node)?.let { target ->
             if (target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
@@ -32,6 +36,7 @@ class ScreenActions(private val service: AccessibilityService) {
 
     /** Types [text] into a field and reads it back; false when the field didn't take it. */
     suspend fun type(element: ScreenReader.Element, text: String): Boolean {
+        overlay.tap(element.bounds)
         val node = element.node.also { runCatching { it.refresh() } }
         node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
         if (!node.isFocused) node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
@@ -58,24 +63,61 @@ class ScreenActions(private val service: AccessibilityService) {
         return node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
     }
 
-    /** Scrolls [element] (or the first scrollable list) by a page; a swipe as the last resort. */
-    suspend fun scroll(screen: ScreenReader.Screen, element: ScreenReader.Element?, down: Boolean): Boolean {
-        val target = element?.takeIf { it.scrollable } ?: screen.elements.firstOrNull { it.scrollable }
+    /**
+     * Scrolls [element] (or the biggest list on screen) by a page towards [direction].
+     *
+     * Up and down go through the list's own action, with a swipe as the last resort.
+     * Left and right are a real swipe unless the view names that direction: "forward"
+     * means down in most lists, and on the home screen a vertical move opens the app
+     * drawer instead of turning the page.
+     */
+    suspend fun scroll(screen: ScreenReader.Screen, element: ScreenReader.Element?, direction: ScrollDirection): Boolean {
+        val metrics = service.resources.displayMetrics
+        val target = element?.takeIf { it.scrollable }
+            ?: if (direction.horizontal) null
+            else screen.elements.filter { it.scrollable }.maxByOrNull { it.bounds.width().toLong() * it.bounds.height() }
+
+        // A page indicator is "scrollable" too, but far too small to swipe on
+        val area = target?.bounds?.takeIf {
+            it.width() >= metrics.widthPixels * 0.5 && it.height() >= metrics.heightPixels * 0.06
+        } ?: Rect(0, 0, metrics.widthPixels, metrics.heightPixels)
+        val line = SwipeLine.within(area.left, area.top, area.right, area.bottom, direction)
+        overlay.swipe(line)
+
         if (target != null) {
             runCatching { target.node.refresh() }
-            val action = if (down) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
-            if (target.node.performAction(action)) return true
+            val action = nodeScrollAction(target.node, direction)
+            if (action != null && target.node.performAction(action)) {
+                // Nested lists (HyperOS Settings): the outer one accepts the action and nothing moves
+                PanelControl.awaitQuiet()
+                if (ScreenReader.read(service)?.signature() != screen.signature()) return true
+            }
         }
-        val metrics = service.resources.displayMetrics
-        val x = metrics.widthPixels / 2f
-        val (from, to) = if (down) 0.72f to 0.30f else 0.30f to 0.72f
         return gesture(
             Path().apply {
-                moveTo(x, metrics.heightPixels * from)
-                lineTo(x, metrics.heightPixels * to)
+                moveTo(line.fromX, line.fromY)
+                lineTo(line.toX, line.toY)
             },
             durationMs = 350
         )
+    }
+
+    /** The node's own action for [direction], or null when only a swipe is sure to go that way. */
+    private fun nodeScrollAction(node: AccessibilityNodeInfo, direction: ScrollDirection): Int? {
+        val offered = node.actionList.map { it.id }
+        val named = when (direction) {
+            ScrollDirection.DOWN -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN
+            ScrollDirection.UP -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP
+            ScrollDirection.RIGHT -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT
+            ScrollDirection.LEFT -> AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT
+        }.id
+        if (named in offered) return named
+        if (direction.horizontal) return null
+        val sideways = AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.id in offered ||
+            AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.id in offered
+        if (sideways) return null
+        return if (direction.forward) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+        else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
     }
 
     fun back() = service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
@@ -121,4 +163,8 @@ class ScreenActions(private val service: AccessibilityService) {
             if (!ok && cont.isActive) cont.resume(false)
         }
     } ?: false
+
+    private companion object {
+        const val SHOW_BEFORE_TAP_MS = 180L
+    }
 }
