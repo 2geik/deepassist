@@ -75,7 +75,7 @@ class ScreenActions(private val service: AccessibilityService, private val overl
         val metrics = service.resources.displayMetrics
         val target = element?.takeIf { it.scrollable }
             ?: if (direction.horizontal) null
-            else screen.elements.filter { it.scrollable }.maxByOrNull { it.bounds.width().toLong() * it.bounds.height() }
+            else screen.elements.filter { it.scrollable && !sideways(it.node) }.maxByOrNull { it.bounds.width().toLong() * it.bounds.height() }
 
         // A page indicator is "scrollable" too, but far too small to swipe on
         val area = target?.bounds?.takeIf {
@@ -88,9 +88,9 @@ class ScreenActions(private val service: AccessibilityService, private val overl
             runCatching { target.node.refresh() }
             val action = nodeScrollAction(target.node, direction)
             if (action != null && target.node.performAction(action)) {
-                // Nested lists (HyperOS Settings): the outer one accepts the action and nothing moves
+                // Nested lists (HyperOS Settings, YouTube): the outer one accepts the action and nothing moves
                 PanelControl.awaitQuiet()
-                if (ScreenReader.read(service)?.signature() != screen.signature()) return true
+                if (ScreenReader.read(service)?.scrolledSince(screen) == true) return true
             }
         }
         return gesture(
@@ -113,11 +113,22 @@ class ScreenActions(private val service: AccessibilityService, private val overl
         }.id
         if (named in offered) return named
         if (direction.horizontal) return null
-        val sideways = AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.id in offered ||
-            AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.id in offered
-        if (sideways) return null
+        if (sideways(node)) return null
         return if (direction.forward) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
         else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+    }
+
+    /** Tab pagers and carousels: "forward" there means the next tab, not further down. */
+    private fun sideways(node: AccessibilityNodeInfo): Boolean {
+        val offered = node.actionList.map { it.id }
+        val upOrDown = AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id in offered ||
+            AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.id in offered
+        if (upOrDown) return false
+        val cls = node.className?.toString().orEmpty()
+        return cls.contains("ViewPager") || cls.contains("HorizontalScrollView") ||
+            AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.id in offered ||
+            AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.id in offered ||
+            node.collectionInfo?.let { it.rowCount == 1 && it.columnCount > 1 } == true
     }
 
     fun back() = service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)

@@ -57,23 +57,35 @@ class UsePhoneTool(private val llm: LlmClient) : Tool() {
         )
         runCatching { screenLock?.acquire(timeoutMs) }
         PanelControl.stepAside()
+        val bargeIn = bargeIn?.invoke()
         try {
+            bargeIn?.start(alreadySpeaking = thinkingPhrase)
             val agent = ScreenAgent(
                 context = context,
                 service = service,
                 llm = llm,
-                say = { text -> say?.invoke(text) },
-                ask = { question -> askUser?.invoke(question) },
+                say = { text ->
+                    if (bargeIn == null) say?.invoke(text) else bargeIn.speak(text) { say?.invoke(it) }
+                },
+                ask = { question ->
+                    if (bargeIn == null) askUser?.invoke(question) else bargeIn.paused { askUser?.invoke(question) }
+                },
+                heard = { bargeIn?.heard() },
                 tick = { playEarcon?.invoke(Earcons.Sound.TICK) }
             )
             val shortcuts = ShortcutStore.get(context)
             val known = shortcuts.match(goal)
             val outcome = agent.run(goal, hint = known?.steps?.joinToString("\n"))
             Log.i(TAG, "goal done=${outcome.success} after ${outcome.steps.size} steps, shortcut=${known != null}")
+            // Stopped by the user, so neither a recipe that works nor one that failed
+            outcome.interruptedBy?.let { words ->
+                return ToolResult(success = true, data = outcome.spoken, interruptedBy = words)
+            }
             if (outcome.success) shortcuts.remember(goal, outcome.steps, known?.id)
             else if (!outcome.declined) known?.let { shortcuts.failed(it.id) }
-            return spoken(outcome.success, outcome.spoken)
+            return spoken(outcome.success, outcome.spoken).copy(endsSession = outcome.success && outcome.playing)
         } finally {
+            bargeIn?.stop()
             runCatching { if (screenLock?.isHeld == true) screenLock.release() }
             // The panel comes back with the spoken result and the follow-up question
             PanelControl.restore()

@@ -57,7 +57,11 @@ data class ToolResult(
      * agent's summary): speak it as is instead of sending it back to the LLM.
      * On failure [error] is spoken, so it must be a natural Turkish sentence.
      */
-    val speakDirectly: Boolean = false
+    val speakDirectly: Boolean = false,
+    /** The user talked over the tool; this is their new request and [data] says where it stopped. */
+    val interruptedBy: String? = null,
+    /** What the user asked for is playing now: end the session without a word, don't talk or listen over it. */
+    val endsSession: Boolean = false
 )
 
 // ---- Device-side models ----

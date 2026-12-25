@@ -72,4 +72,28 @@ class EchoFilterTest {
         assertEquals(listOf("bir", "barıs".replace('ı', 'i')), EchoFilter.words("1: Barış"))
         assertFalse(options.judge("3 Cem Karaca").isUser)
     }
+
+    @Test
+    fun strictModeToleratesMisheardForeignTitles() {
+        val title = "Conqueror FFW Team Full Rush Live, Akın Batur"
+        val strict = EchoFilter(title) { EchoFilter.Mode.STRICT }
+        assertFalse(strict.judge("Konker efef Team Full Rush Live").isUser)
+        assertTrue(strict.judge("tamam bu videoyu aç").isUser)
+        assertTrue(strict.judge("hangi kanalda yayınlanmış acaba").isUser)
+    }
+
+    @Test
+    fun onlyShortCommandsCountWhileMediaPlays() {
+        val filter = EchoFilter("") { EchoFilter.Mode.COMMAND_ONLY }
+        assertFalse(filter.judge("Moğollar Türk değildir diyorlar").isUser)
+        assertTrue(filter.judge("tamam bu videoyu aç").isUser)
+    }
+
+    @Test
+    fun addedTextIsEchoToo() {
+        val filter = EchoFilter("")
+        assertTrue(filter.judge("canlı güvercin mezat").isUser)
+        filter.add("Canlı güvercin mezat, Cevatpaşa")
+        assertFalse(filter.judge("canlı güvercin mezat").isUser)
+    }
 }

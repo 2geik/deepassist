@@ -43,6 +43,45 @@ data class SwipeLine(val fromX: Float, val fromY: Float, val toX: Float, val toY
     }
 }
 
+/** Tells a real scroll from a screen that merely changes by itself, like a playing preview. */
+object ScrollCheck {
+
+    /** A labelled thing on screen and its top left corner. */
+    data class Placed(val label: String, val x: Int, val y: Int)
+
+    private val clock = Regex("\\d+(:\\d{2})+|\\d+\\s*(saat|dakika|saniye|sa|dk|sn)\\b")
+
+    /** Running times go; a player's clock ticks without anyone touching the phone. */
+    fun withoutClock(label: String): String = clock.replace(label, "#")
+
+    /**
+     * True when things moved to another place or a good part of them was replaced.
+     * Labels that occur twice ("Beğen" under every video) say nothing and are skipped.
+     */
+    fun moved(before: List<Placed>, after: List<Placed>, tolerance: Int = 12): Boolean {
+        val old = unique(before)
+        val new = unique(after)
+        if (old.isEmpty()) return new.isNotEmpty()
+        val common = old.keys.intersect(new.keys)
+        val shifted = common.count { key ->
+            val a = old.getValue(key)
+            val b = new.getValue(key)
+            kotlin.math.abs(a.x - b.x) > tolerance || kotlin.math.abs(a.y - b.y) > tolerance
+        }
+        if (shifted > 0 && shifted >= common.size * 0.2) return true
+        val gone = old.keys - new.keys
+        // The home screen's "Sayfa 1. Toplam sayfa: 3" changes only when the page does
+        if (gone.any { it.contains("sayfa", ignoreCase = true) && it.any(Char::isDigit) }) return true
+        return gone.size >= maxOf(2.0, old.size * 0.25)
+    }
+
+    private fun unique(items: List<Placed>): Map<String, Placed> =
+        items.filter { it.label.isNotBlank() }
+            .groupBy { withoutClock(it.label) }
+            .filterValues { it.size == 1 }
+            .mapValues { it.value.first() }
+}
+
 /**
  * Notices when the agent goes round in circles, e.g. opening the app drawer and
  * going home again: every screen differs from the one before, but the same

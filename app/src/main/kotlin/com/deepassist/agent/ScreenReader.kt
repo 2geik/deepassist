@@ -80,7 +80,13 @@ object ScreenReader {
 
         /** Changes whenever what the user would see changes — for loop detection. */
         fun signature(): String =
-            packageName + "|" + elements.take(60).joinToString("|") { "${it.role}:${it.label}:${it.value}:${it.checked}" }.hashCode()
+            packageName + "|" + elements.take(60).joinToString("|") { "${it.role}:${ScrollCheck.withoutClock(it.label)}:${it.value}:${it.checked}" }.hashCode()
+
+        /** Whether the content really scrolled between [before] and this screen. */
+        fun scrolledSince(before: Screen): Boolean =
+            packageName != before.packageName || ScrollCheck.moved(before.placed(), placed())
+
+        private fun placed() = elements.map { ScrollCheck.Placed(it.label, it.bounds.left, it.bounds.top) }
     }
 
     fun read(service: AccessibilityService): Screen? {

@@ -1,6 +1,7 @@
 package com.deepassist.agent
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -54,5 +55,28 @@ class ScrollingTest {
     fun pagingThroughDifferentScreensIsFine() {
         val guard = LoopGuard()
         assertTrue((1..20).all { guard.check("page$it", "scroll:down") == LoopGuard.Verdict.OK })
+    }
+
+    private fun at(label: String, y: Int) = ScrollCheck.Placed(label, 0, y)
+
+    @Test
+    fun playingPreviewIsNotAScroll() {
+        // YouTube home, 2026-12-26: only the preview's clock changed, so 20 failed scrolls looked fine
+        val before = listOf(at("Video A", 200), at("Video B", 700), at("2 saat 15 dakika 59 saniye", 900), at("0:41", 950), at("Beğen", 650))
+        val after = listOf(at("Video A", 200), at("Video B", 700), at("2 saat 16 dakika 3 saniye", 900), at("0:45", 950), at("Beğen", 650))
+        assertFalse(ScrollCheck.moved(before, after))
+    }
+
+    @Test
+    fun shiftedOrReplacedContentIsAScroll() {
+        val before = listOf(at("Ana Sayfa", 1500), at("Video A", 200), at("Video B", 700))
+        assertTrue(ScrollCheck.moved(before, listOf(at("Ana Sayfa", 1500), at("Video B", 100), at("Video C", 600))))
+        assertTrue(ScrollCheck.moved(before, listOf(at("Ana Sayfa", 1500), at("Video X", 200), at("Video Y", 700))))
+    }
+
+    @Test
+    fun homeScreenPageTurnIsAScroll() {
+        val dock = listOf(at("Telefon", 1500), at("Chrome", 1500), at("Kamera", 1500))
+        assertTrue(ScrollCheck.moved(dock + at("Sayfa 1. Toplam sayfa: 3", 1400), dock + at("Sayfa 2. Toplam sayfa: 3", 1400)))
     }
 }

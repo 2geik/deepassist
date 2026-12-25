@@ -40,6 +40,7 @@ import com.deepassist.speech.AndroidStt
 import com.deepassist.speech.MetaStt
 import com.deepassist.speech.EmaTts
 import com.deepassist.speech.SttResult
+import com.deepassist.agent.AgentBargeIn
 import com.deepassist.agent.ScreenAgent
 import com.deepassist.camera.LastPhoto
 import com.deepassist.tools.EndConversationTool
@@ -140,6 +141,7 @@ class AssistantForegroundService : Service() {
     @Volatile private var answerSpeaking = false
     // The voice now playing was cut on purpose: no on-device retry of it
     @Volatile private var answerInterrupted = false
+    @Volatile private var agentBargeIn: AgentBargeIn? = null
     // What the user said over the last answer: the next request, without listening again
     @Volatile private var bargedInText: String? = null
     // The next request follows an answer the user cut short: the model is told so
@@ -180,6 +182,7 @@ class AssistantForegroundService : Service() {
         toolRegistry = ToolRegistry({ question -> askUser(question) }, llm)
         Tool.playEarcon = { earcons.play(it) }
         Tool.say = { text -> awaitPhrase(); speak(text) }
+        Tool.bargeIn = { AgentBargeIn(serviceScope, agentBargeInHooks).also { agentBargeIn = it } }
         Tool.sayQuick = { text -> androidTts.speak(text, volume = CUE_VOLUME) }
         toolRegistry.initialize(this)
         chatHistory = ChatHistoryStore.get(this)
@@ -391,7 +394,7 @@ class AssistantForegroundService : Service() {
                         break
                     }
                     // Once per release, after the first finished request: what's new
-                    if (!lastAnswerCutShort && WhatsNew.shouldSpeak(this@AssistantForegroundService)) {
+                    if (!lastAnswerCutShort && bargedInText == null && WhatsNew.shouldSpeak(this@AssistantForegroundService)) {
                         WhatsNew.markSpoken(this@AssistantForegroundService)
                         DiagLog.event("Session", "spoke what's new")
                         speak(WhatsNew.SPOKEN)
@@ -588,7 +591,7 @@ class AssistantForegroundService : Service() {
      * completion may request further tools (e.g. search_contacts → make_phone_call),
      * so this loops until a text answer arrives or MAX_TOOL_ROUNDS is hit.
      *
-     * @return true when the conversation ended (end_conversation or error).
+     * @return true when the conversation ended (end_conversation, media started or error).
      */
     private suspend fun runAgentLoop(
         initialToolCalls: List<ToolCall>,
@@ -616,6 +619,25 @@ class AssistantForegroundService : Service() {
             conversation.addAssistantMessage(null, toolCalls, reasoning)
             val results = executeToolCalls(toolCalls, phraseSpoken)
             conversation.addMessages(ToolParser.buildToolCallMessages(toolCalls, results))
+
+            // The user talked over the screen agent: their words are the next request, and
+            // the tool result above tells the model where it stopped
+            results.values.firstNotNullOfOrNull { it.interruptedBy }?.let { words ->
+                bargedInText = words
+                answerInterrupted = false // that cut is over; the next voice may play
+                // Opening the app didn't end the session, the user is still talking to us
+                uiHandedOff = false
+                return false
+            }
+
+            // The video the user asked for is playing: get out of its way
+            results.values.firstOrNull { it.endsSession }?.let { result ->
+                conversation.addAssistantMessage(result.data)
+                currentChatId?.let { id -> runCatching { chatHistory.append(id, "assistant", result.data) } }
+                DiagLog.event("Session", "media playing, closing")
+                OverlayService.hide(this)
+                return true
+            }
 
             // Tools whose result is the answer itself skip the extra LLM round
             directAnswer(toolCalls, results)?.let { answer ->
@@ -942,6 +964,36 @@ class AssistantForegroundService : Service() {
         }
     }
 
+    /** The user talking over the screen agent, see [AgentBargeIn]. */
+    private val agentBargeInHooks = object : AgentBargeIn.Hooks {
+        override fun usable() = metaUsable() && PermissionsHelper.hasMicrophone(this@AssistantForegroundService)
+
+        override fun mediaPlaying() =
+            (getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.isMusicActive == true
+
+        override suspend fun listen(echo: EchoFilter, onTalking: () -> Unit) = metaStt.listen(
+            onPartial = { },
+            onSpeechEnd = { speechEnded() },
+            echo = echo,
+            onBargeIn = onTalking
+        )
+
+        override fun onTalking() {
+            cutVoice("agent barge-in")
+            listenEndPlayed = false
+            VoiceActivity.set(VoiceActivity.Phase.LISTENING)
+            Haptics.listenStart(this@AssistantForegroundService)
+        }
+
+        override fun onFalseAlarm() {
+            DiagLog.event("Speech", "agent barge-in: nothing understood, going on")
+            answerInterrupted = false
+            VoiceActivity.set(VoiceActivity.Phase.THINKING)
+        }
+
+        override fun now() = SystemClock.elapsedRealtime()
+    }
+
     /** Short answers end before anyone could cut in; Android's recognizer can't run beside the voice. */
     private fun bargeInUsable(text: String): Boolean =
         text.length >= BARGE_IN_MIN_CHARS && secureStore.voiceResponseEnabled &&
@@ -1021,6 +1073,8 @@ class AssistantForegroundService : Service() {
     }
 
     private fun endCurrentSession() {
+        agentBargeIn?.stop()
+        agentBargeIn = null
         stopWaitingTone()
         abandonAudioFocus()
         currentSessionJob?.cancel()

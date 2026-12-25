@@ -11,7 +11,18 @@ import java.util.Locale
  *
  * Pure Kotlin (no Android, no lookaround regex) so it is unit-tested on the JVM.
  */
-class EchoFilter(spoken: String) {
+class EchoFilter(spoken: String, private val mode: () -> Mode = { Mode.NORMAL }) {
+
+    /** How sure to be before calling it the user. */
+    enum class Mode {
+        NORMAL,
+
+        /** Most of a longer phrase must be new: titles in other languages come back misheard. */
+        STRICT,
+
+        /** A short phrase with a command word; for when a video or the radio is playing. */
+        COMMAND_ONLY
+    }
 
     data class Verdict(
         /** The heard text is (at least partly) the user, not the assistant's voice. */
@@ -22,19 +33,30 @@ class EchoFilter(spoken: String) {
         val novel: Int
     )
 
-    private val spokenWords: List<String> = words(spoken)
+    @Volatile
+    private var spokenWords: List<String> = words(spoken)
+
+    /** More text is being read out; only the latest words can still come back as an echo. */
+    fun add(spoken: String) {
+        spokenWords = (spokenWords + words(spoken)).takeLast(KEEP_WORDS)
+    }
 
     fun judge(heard: String): Verdict {
         val heardWords = words(heard)
         if (heardWords.isEmpty()) return Verdict(false, 0, 0, 0)
         val novelWords = heardWords.filter { w -> spokenWords.none { similar(w, it) } }
         val novel = novelWords.size
-        val isUser = when {
-            // One clear command word the answer doesn't contain: "dur", "yeter", "aç"
-            novelWords.any { it in COMMANDS } -> true
-            // A single new word may be a misheard word of the answer: wait for more
-            heardWords.size < 2 -> false
-            else -> novel >= 2
+        val command = novelWords.any { it in COMMANDS }
+        val isUser = when (mode()) {
+            Mode.COMMAND_ONLY -> command && heardWords.size <= SHORT_PHRASE
+            Mode.STRICT -> command || novel >= 3 && novel * 10 >= heardWords.size * 6
+            Mode.NORMAL -> when {
+                // One clear command word the answer doesn't contain: "dur", "yeter", "aç"
+                command -> true
+                // A single new word may be a misheard word of the answer: wait for more
+                heardWords.size < 2 -> false
+                else -> novel >= 2
+            }
         }
         return Verdict(isUser, if (isUser) echoPrefix(heardWords) else 0, heardWords.size, novel)
     }
@@ -83,11 +105,14 @@ class EchoFilter(spoken: String) {
         private val TR = Locale("tr", "TR")
         private val SPACE = Regex("\\s+")
         private const val ALIGN_WINDOW = 4
+        private const val KEEP_WORDS = 80
+        private const val SHORT_PHRASE = 10
 
         /** Short replies that end or redirect an answer; they decide on their own. */
         private val COMMANDS = setOf(
             "dur", "durdur", "sus", "yeter", "kes", "bekle", "tamam", "ac", "oynat", "evet", "hayir",
-            "istiyorum", "istemiyorum", "olsun", "gec", "sonraki", "baska", "kapat", "anladim"
+            "istiyorum", "istemiyorum", "olsun", "gec", "sonraki", "baska", "kapat", "anladim",
+            "devam", "atla", "oku", "kaydir"
         )
 
         private val NUMBERS = mapOf(

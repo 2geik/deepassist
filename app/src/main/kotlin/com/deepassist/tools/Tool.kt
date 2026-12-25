@@ -66,6 +66,10 @@ abstract class Tool {
         @Volatile
         var sayQuick: (suspend (String) -> Unit)? = null
 
+        /** Set by the service: a listener for the user talking over a long-running tool. */
+        @Volatile
+        var bargeIn: (() -> com.deepassist.agent.AgentBargeIn)? = null
+
         /** Set by the service: plays a feedback sound (shutter, agent step). */
         @Volatile
         var playEarcon: ((com.deepassist.speech.Earcons.Sound) -> Unit)? = null

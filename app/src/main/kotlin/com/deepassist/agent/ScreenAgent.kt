@@ -27,16 +27,28 @@ class ScreenAgent(
     private val llm: LlmClient,
     private val say: suspend (String) -> Unit,
     private val ask: suspend (String) -> String?,
-    private val tick: () -> Unit
+    private val tick: () -> Unit,
+    /** What the user said over the agent ([AgentBargeIn.heard]); null to carry on. */
+    private val heard: suspend () -> String? = { null }
 ) {
 
     /** [declined]: the user said no to sending or paying — not a failure of the way taken. */
-    data class Outcome(val success: Boolean, val spoken: String, val steps: List<String>, val declined: Boolean = false)
+    data class Outcome(
+        val success: Boolean, val spoken: String, val steps: List<String>, val declined: Boolean = false,
+        /** The user's words when they cut in; [spoken] is then a note for the main model, not for the user. */
+        val interruptedBy: String? = null,
+        /** The goal was to play something and it plays now. */
+        val playing: Boolean = false
+    )
 
     private val overlay = TouchOverlay(service)
     private val actions = ScreenActions(service, overlay)
     private val loopGuard = LoopGuard()
     private val history = mutableListOf<String>()
+
+    /** What was read out and what to remember: the model only ever sees the current screen. */
+    private val readAloud = mutableListOf<String>()
+    private val notes = mutableListOf<String>()
 
     suspend fun run(goal: String, hint: String? = null): Outcome {
         running = true
@@ -60,6 +72,7 @@ class ScreenAgent(
 
         for (step in 1..MAX_STEPS) {
             currentCoroutineContext().ensureActive()
+            heard()?.let { return interrupted(it, goal) }
             val screen = ScreenReader.read(service) ?: run {
                 delay(700)
                 ScreenReader.read(service)
@@ -86,7 +99,7 @@ class ScreenAgent(
                     user = stepMessage(goal, hint, step, screen, withImage = image != null,
                         secure = (shot as? ScreenCapture.Result.Failed)?.reason == ScreenCapture.Reason.SECURE),
                     jpeg = image?.bytes,
-                    maxTokens = 400
+                    maxTokens = 800
                 )
             }
             val decision = reply.getOrNull()?.let { parse(it) }
@@ -113,9 +126,22 @@ class ScreenAgent(
                     return done(false, "Aynı adımları tekrarlayıp duruyorum, bunu yapamadım. Şu an ${screen.appName} açık.")
             }
 
+            decision.str("note").takeIf { it.isNotBlank() && it !in notes }?.let { notes += it }
+            // Read before acting, while it is still on screen; the content itself is never logged.
+            // One by one: when the user says "bunu aç", the last one is the one they mean
+            val toRead = decision.strings("read").filter { it !in readAloud }
+            for (item in toRead) {
+                heard()?.let { return interrupted(it, goal) }
+                readAloud += item
+                say(item)
+            }
+            // The user may have started talking meanwhile: nothing is touched after that
+            heard()?.let { return interrupted(it, goal) }
+
             if (action != "scroll") endReached = null
             when (action) {
                 "done" -> return done(true, decision.str("summary").ifBlank { "Tamamladım." })
+                    .copy(playing = decision.str("playing") == "true")
                 "fail" -> return done(false, decision.str("summary").ifBlank { "Bunu yapamadım." })
                 "ask_user" -> {
                     val question = decision.str("question").ifBlank { return done(false, "Bir şey sormam gerekti ama soramadım.") }
@@ -214,7 +240,7 @@ class ScreenAgent(
                     tick()
                     PanelControl.awaitQuiet()
                     // A swipe at the last page "succeeds" too; tell the model what really happened
-                    val moved = ok && ScreenReader.read(service)?.signature() != signature
+                    val moved = ok && ScreenReader.read(service)?.scrolledSince(screen) == true
                     history += "$step. Kaydır ${direction.spoken} → " + when {
                         moved -> "kaydırıldı"
                         ok -> "ekran değişmedi: bu yönün sonundasın. Aradığın görünmüyorsa ters yöne kaydır"
@@ -239,10 +265,26 @@ class ScreenAgent(
                 }
             }
             PanelControl.awaitQuiet()
-            if (step % 4 == 0) decision.str("say").takeIf { it.isNotBlank() }?.let { say(it) }
+            if (step % 4 == 0 && toRead.isEmpty()) decision.str("say").takeIf { it.isNotBlank() }?.let { say(it) }
         }
         return done(false, "Çok fazla adım sürdü, yarıda bıraktım.")
     }
+
+    private fun interrupted(words: String, goal: String) = Outcome(
+        success = false,
+        spoken = buildString {
+            append("Kullanıcı bu iş sürerken araya girdi; iş durduruldu, ekran olduğu gibi duruyor. Yarım kalan iş: ").append(goal)
+            if (readAloud.isNotEmpty()) {
+                append("\nO ana kadar sesli okunanlar (sırayla):\n")
+                readAloud.takeLast(15).forEach { append("- ").append(it).append('\n') }
+                append("Söz kesildiğinde okunan (\"bu\", \"bunu\" derse kastettiği): ").append(readAloud.last())
+            }
+            append("\nKullanıcının yeni sözü sıradaki mesajda. Ekrandaki bir şeyi açmasını ya da işe devam etmeni isterse use_phone ")
+            append("çağır ve goal içine uygulamayı, tam başlığı, devam ediyorsa okunmuş başlıkları yaz. Sadece durmanı istediyse kısaca onayla.")
+        },
+        steps = history.toList(),
+        interruptedBy = words
+    )
 
     /** What counts as "the same action again" for [LoopGuard]; null for actions that don't touch the phone. */
     private fun repeatKey(action: String, decision: JsonObject): String? = when (action) {
@@ -302,6 +344,14 @@ class ScreenAgent(
         append("ADIM: ").append(step).append('/').append(MAX_STEPS).append('\n')
         append("ÖNCEKİ ADIMLAR:\n")
         if (history.isEmpty()) append("(yok)\n") else history.takeLast(14).forEach { append(it).append('\n') }
+        if (readAloud.isNotEmpty()) {
+            append("KULLANICIYA SESLİ OKUDUKLARIN (tekrar okuma):\n")
+            readAloud.takeLast(12).forEach { append("- ").append(it).append('\n') }
+        }
+        if (notes.isNotEmpty()) {
+            append("NOTLARIN:\n")
+            notes.takeLast(20).forEach { append("- ").append(it).append('\n') }
+        }
         append("\nŞU ANKİ EKRAN:\n").append(screen.describe())
         if (withImage) append("\n(Ekran görüntüsü ekte; numaralı kutular listedeki numaralardır.)\n")
         if (secure) append("\n(Bu uygulama ekran görüntüsüne izin vermiyor; sadece listeyi kullan.)\n")
@@ -314,6 +364,13 @@ class ScreenAgent(
 
     private fun JsonObject.str(key: String): String =
         get(key)?.takeUnless { it.isJsonNull }?.let { runCatching { it.asString }.getOrNull() }?.trim().orEmpty()
+
+    /** A list, or a single text where the model gave one. */
+    private fun JsonObject.strings(key: String): List<String> {
+        val value = get(key)?.takeUnless { it.isJsonNull } ?: return emptyList()
+        val items = if (value.isJsonArray) value.asJsonArray.toList() else listOf(value)
+        return items.mapNotNull { runCatching { it.asString.trim() }.getOrNull() }.filter { it.isNotEmpty() }
+    }
 
     private fun JsonObject.int(key: String): Int =
         get(key)?.takeUnless { it.isJsonNull }?.let { runCatching { it.asInt }.getOrNull() } ?: -1
@@ -334,7 +391,7 @@ class ScreenAgent(
 Sen görme engelli bir kullanıcının telefonunu onun yerine kullanan bir asistansın. Her adımda ekrandaki öğelerin numaralı listesini (ve gerekirse ekran görüntüsünü) görürsün ve hedefe ulaşmak için TEK bir aksiyon seçersin.
 
 CEVAP: Sadece şu biçimde bir JSON nesnesi ver:
-{"thought": "kısa gerekçe", "action": "...", "id": 0, "text": "", "app": "", "direction": "down", "sensitive": "none", "recipient": "", "say": "", "summary": "", "question": ""}
+{"thought": "kısa gerekçe", "action": "...", "id": 0, "text": "", "app": "", "direction": "down", "sensitive": "none", "recipient": "", "read": [], "note": "", "say": "", "summary": "", "playing": false, "question": ""}
 
 AKSİYONLAR:
 - open_app: "app" alanındaki uygulamayı aç (ör. "Ayarlar", "WhatsApp", "Haritalar"). Hedef başka bir uygulamadaysa önce bunu kullan.
@@ -361,6 +418,10 @@ KURALLAR:
 - Kullanıcı "iki kere kaydır" gibi sayı verdiyse ÖNCEKİ ADIMLAR'daki "kaydırıldı" satırlarını say; sayı tamamlanınca done de, fazladan kaydırma. "ekran değişmedi" yazıyorsa o yönde sayfa bitmiştir: o yönü tekrar deneme. Bir şey arıyorsan ters yöne kaydır (liste zaten sonda açılmış olabilir); sadece kaydırman istendiyse bunu summary'de söyle.
 - Aynı şeyi iki kez deneyip olmuyorsa farklı yol dene; üç denemede olmazsa fail.
 - done demeden önce hedefin gerçekten ekranda gerçekleştiğini gör (ör. mesaj sohbette görünüyor, ayar açık görünüyor). Göremiyorsan summary'de "emin değilim" de.
+- Sadece şu anki ekranı görürsün; önceki ekranların içeriği sende kalmaz. Kullanıcı bir şeyleri OKUMANI istediyse (başlıklar, yorumlar, haberler) her ekranda, kaydırmadan ÖNCE, o ekrandaki yeni içeriği "read" listesine yaz, her öğe ayrı bir metin (ör. ["Birinci başlık, kanal adı", "İkinci başlık, kanal adı"]): hemen sesli okunur. video için sadece başlık ve kanal adı yeter, reklamları, düğmeleri ve daha önce okuduklarını atla. Aynı cevapta aksiyonu da ver (ör. scroll).
+- Okuma işinde kullanıcı sayı vermediyse yaklaşık on öğe okuyunca done de; summary'de okuduklarını tekrarlama, "Devam etmemi ister misin?" diye sor. Okumadığın bir şeyi okudum deme.
+- Okunması istenmeyen ama sonra lazım olacak bilgiyi (karşılaştırma, arama sonucu) "note" alanına kısaca yaz.
+- Hedef bir videoyu, canlı yayını, müziği ya da radyoyu açmaksa ve şu an oynuyorsa done ile "playing": true ver; asistan konuşmadan kapanır, kullanıcı doğrudan onu dinler. Ana sayfadaki sessiz önizleme oynatma sayılmaz; diğer bütün işlerde false.
 - "say": kullanıcıyı bilgilendirmek için en fazla altı kelimelik durum (ör. "Ayarları açtım, ilerliyorum"); boş da olabilir.
 - Numara, paket adı, koordinat gibi teknik şeyleri summary veya say içinde söyleme.
         """.trimIndent()
