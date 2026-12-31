@@ -22,7 +22,7 @@ class UsePhoneTool(private val llm: LlmClient) : Tool() {
     override val name = "use_phone"
     override val description =
         "Telefonu kullanıcının yerine ekrana bakıp dokunarak kullanır: ayar değiştirme (ör. yazı boyutu, Bluetooth, " +
-            "ekran zaman aşımı), bir uygulamanın içinde gezinme, bilgi bulma, form doldurma, başka bir araçla yapılamayan " +
+            "ekran zaman aşımı), bir uygulamanın ya da sayfanın içinde gezinme, kaydırarak bütün listeyi okuma, bilgi bulma, form doldurma, başka bir araçla yapılamayan " +
             "her türlü telefon işi. Arama, SMS, WhatsApp mesajı, YouTube, alarm, ses, parlaklık gibi işler için ÖNCE kendi " +
             "araçlarını kullan; bu araç onların yapamadığı işler içindir. Sonuç doğrudan kullanıcıya okunur."
     override val parameters = mapOf(

@@ -69,9 +69,43 @@ object EmaText {
     private val UNITS = listOf(
         Regex("(\\d)\\s?₺") to "$1 lira", Regex("(\\d)\\s?TL\\b") to "$1 lira", Regex("\\$\\s?(\\d)") to "$1 dolar ",
         Regex("(\\d)\\s?\\$") to "$1 dolar", Regex("€\\s?(\\d)") to "$1 avro ", Regex("(\\d)\\s?€") to "$1 avro",
-        Regex("(\\d)\\s?°C?") to "$1 derece", Regex("(\\d)\\s?km\\b") to "$1 kilometre",
-        Regex("(\\d)\\s?kg\\b") to "$1 kilo", Regex("(\\d)\\s?cm\\b") to "$1 santim"
+        Regex("(\\d)\\s?°C?") to "$1 derece",
+        unit("km", "kilometre"), unit("kg", "kilo"), unit("cm", "santim"), unit("mm", "milimetre"), unit("m", "metre"),
+        unit("gr?", "gram"), unit("mg", "miligram"), unit("lt|L", "litre"), unit("ml|mL", "mililitre"),
+        unit("GB", "gigabayt"), unit("MB", "megabayt"), unit("dk|DK|Dk", "dakika"), unit("sn", "saniye"), unit("sa", "saat")
     )
+
+    /** [short] right after a number and not the start of a longer word. */
+    private fun unit(short: String, word: String) = Regex("(\\d)\\s?(?:$short)([^\\p{L}\\d]|$)") to "$1 $word$2"
+
+    // What listings and forms are full of: "3+1, 120 m², 2. kat, Akasya Sok."
+    private val SIGNS = listOf(
+        Regex("\\s?/\\s?(?:m²|m\\^2|m2\\b)") to " metrekare başına",
+        Regex("\\bkm(?:²|\\^2|2\\b)") to " kilometrekare", Regex("\\bcm(?:²|\\^2|2\\b)") to " santimetrekare",
+        Regex("(\\d)km(?:²|\\^2|2\\b)") to "$1 kilometrekare", Regex("(\\d)m(?:²|\\^2|2\\b)") to "$1 metrekare",
+        Regex("(\\d)m(?:³|\\^3|3\\b)") to "$1 metreküp",
+        Regex("\\bm(?:²|\\^2|2\\b)") to " metrekare", Regex("\\bm(?:³|\\^3|3\\b)") to " metreküp",
+        // Half rooms: 2.5+1
+        Regex("(\\d)[.,]5\\s?\\+\\s?(\\d)") to "$1 buçuk artı $2",
+        Regex("(\\d)\\s?\\+\\s?(\\d)") to "$1 artı $2",
+        Regex("(\\d)\\s?[x×]\\s?(\\d)") to "$1 çarpı $2",
+        Regex("\\b(?:Mah|Mh)\\.") to "Mahallesi", Regex("\\b(?:Cad|Cd)\\.") to "Caddesi",
+        Regex("\\b(?:Sok|Sk)\\.") to "Sokak", Regex("\\bApt\\.") to "Apartmanı"
+    )
+
+    /** "2. kat": a number that goes on in lower case is an ordinal, not the end of a sentence. */
+    private val ORDINAL = Regex("(^|[^\\d.,])(\\d{1,4})\\.\\s([a-zçğıöşü])")
+    private val ORDINALS = mapOf(
+        "bir" to "birinci", "iki" to "ikinci", "üç" to "üçüncü", "dört" to "dördüncü", "beş" to "beşinci",
+        "altı" to "altıncı", "yedi" to "yedinci", "sekiz" to "sekizinci", "dokuz" to "dokuzuncu", "on" to "onuncu",
+        "yirmi" to "yirminci", "otuz" to "otuzuncu", "kırk" to "kırkıncı", "elli" to "ellinci", "altmış" to "altmışıncı",
+        "yetmiş" to "yetmişinci", "seksen" to "sekseninci", "doksan" to "doksanıncı", "yüz" to "yüzüncü", "bin" to "bininci"
+    )
+
+    private fun ordinal(n: Long): String {
+        val words = number(n).split(' ')
+        return (words.dropLast(1) + (ORDINALS[words.last()] ?: words.last())).joinToString(" ")
+    }
 
     private fun readNumbers(text: String): String {
         var t = text
@@ -81,7 +115,9 @@ object EmaText {
             val min = m.groupValues[2].toInt()
             if (min == 0) "${number(h.toLong())}" else "${number(h.toLong())} ${number(min.toLong())}"
         }
+        for ((re, to) in SIGNS) t = re.replace(t, to)
         for ((re, to) in UNITS) t = re.replace(t, to)
+        t = ORDINAL.replace(t) { m -> "${m.groupValues[1]}${ordinal(m.groupValues[2].toLong())} ${m.groupValues[3]}" }
         t = NUMBER.replace(t) { m ->
             val percent = m.groupValues[1].isNotEmpty() || m.groupValues[4].isNotEmpty()
             val whole = m.groupValues[2].replace(".", "").toLongOrNull()

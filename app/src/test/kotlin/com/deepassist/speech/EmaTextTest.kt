@@ -38,6 +38,23 @@ class EmaTextTest {
         assertEquals("a b", EmaText.spoken("a * # b"))
     }
 
+    /** Read off a listings page on 31 December 2026, where "m²" and "+" went unsaid. */
+    @Test
+    fun listingsAreReadInWords() {
+        for (area in listOf("60 m²", "60m²", "60 m^2", "60m2", "60 m2")) assertEquals("altmış metrekare", EmaText.spoken(area))
+        assertEquals("brüt metrekare: yüz on", EmaText.spoken("Brüt m²: 110"))
+        assertEquals("iki artı bir kiralık daire", EmaText.spoken("2+1 kiralık daire"))
+        assertEquals("üç artı bir, iki buçuk artı bir", EmaText.spoken("3 + 1, 2.5+1"))
+        assertEquals("iki artı bir, doksan metrekare, otuz iki bin beş yüz lira.", EmaText.spoken("2+1, 90 m², 32.500 TL."))
+        assertEquals("beş yüz lira metrekare başına", EmaText.spoken("500 TL/m²"))
+        assertEquals("üçüncü katta, yirmi birinci yüzyıl", EmaText.spoken("3. katta, 21. yüzyıl"))
+        assertEquals("metroya iki yüz elli metre, yüz elli gram, beş dakika.", EmaText.spoken("Metroya 250 m, 150 gr, 5 dk."))
+        assertEquals("akasya sokak gül apartmanı", EmaText.spoken("Akasya Sok. Gül Apt."))
+        // What only looks like one of these
+        assertEquals("üç mütevazı ev, iki gün, beş mavi", EmaText.spoken("3 mütevazı ev, 2 gün, 5 mavi"))
+        assertEquals("evler üç. sonra dört.", EmaText.spoken("Evler 3. Sonra 4."))
+    }
+
     @Test
     fun pieceMatchesEmasOwnInput() {
         // Reference values from ema_lightning's Engine.piece for the same text

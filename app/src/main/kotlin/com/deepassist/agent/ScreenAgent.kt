@@ -8,6 +8,12 @@ import com.deepassist.util.AppLauncher
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import kotlinx.coroutines.currentCoroutineContext
+import android.os.SystemClock
+import com.deepassist.util.DiagLog
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
@@ -46,15 +52,41 @@ class ScreenAgent(
     private val loopGuard = LoopGuard()
     private val history = mutableListOf<String>()
     private val told = StepHistory()
+    private val telling = Telling()
+
+    // The voice runs beside the work: a step is decided while the last sentence is still read
+    private var talking: CoroutineScope? = null
+    private var voice: Job? = null
+
+    /** Says [lines] one after another once what is being said has ended; [began] when one starts. */
+    private fun talk(lines: List<String>, began: (String) -> Unit = {}) {
+        val before = voice
+        voice = talking?.launch {
+            before?.join()
+            for (line in lines) {
+                if (heard() != null) return@launch // the loop sees it too and ends the run
+                began(line)
+                say(line)
+            }
+        }
+    }
 
     /** What was read out and what to remember: the model only ever sees the current screen. */
-    private val readAloud = mutableListOf<String>()
+    private val readAloud = java.util.Collections.synchronizedList(mutableListOf<String>())
+    /** [readAloud] and what waits to be read, so that nothing is read twice. */
+    private val toBeRead = mutableListOf<String>()
     private val notes = mutableListOf<String>()
 
     suspend fun run(goal: String, hint: String? = null): Outcome {
         running = true
         try {
-            return withTimeoutOrNull(DEADLINE_MS) { loop(goal, hint) }
+            return withTimeoutOrNull(DEADLINE_MS) {
+                // What is being said is finished before the result; what the user cut off is not
+                coroutineScope {
+                    talking = this
+                    loop(goal, hint).also { if (it.interruptedBy != null) voice?.cancel() }
+                }
+            }
                 ?: Outcome(false, "Bu iş çok uzun sürdü, yarıda bıraktım.", history.toList())
         } finally {
             running = false
@@ -63,6 +95,7 @@ class ScreenAgent(
 
     private suspend fun loop(goal: String, hint: String?): Outcome {
         var lastSignature = ""
+        var fresh: ScreenReader.Screen? = null // as the last step left it
         var lastAction = ""
         var sameScreen = 0
         var badReplies = 0
@@ -76,11 +109,12 @@ class ScreenAgent(
         for (step in 1..MAX_STEPS) {
             currentCoroutineContext().ensureActive()
             heard()?.let { return interrupted(it, goal) }
-            val screen = ScreenReader.read(service) ?: run {
+            val screen = fresh.also { fresh = null } ?: ScreenReader.read(service) ?: run {
                 delay(700)
                 ScreenReader.read(service)
             } ?: return done(false, "Ekranı okuyamadım, devam edemiyorum.")
 
+            val readAt = SystemClock.elapsedRealtime()
             val signature = screen.signature()
             if (signature == lastSignature) {
                 sameScreen++
@@ -90,11 +124,12 @@ class ScreenAgent(
                 looked = false
                 lastSignature = signature
             }
-            if (sameScreen >= 3) {
+            // Pages load slowly, and a press on one may need its second way
+            if (sameScreen >= if (screen.webContent) 5 else 3) {
                 return done(false, "Aynı ekranda takıldım, devam edemedim. Şu an ${screen.appName} açık.")
             }
 
-            val shot = if (screen.poor || screen.hiddenSlider || wantScreenshot) {
+            val shot = if (screen.poor || screen.hiddenSlider || screen.unnamedBoxes || wantScreenshot) {
                 overlay.unseen { ScreenCapture.take(service, screen.elements) }
             } else null
             wantScreenshot = false
@@ -108,6 +143,7 @@ class ScreenAgent(
                 )
             }
             val decision = reply.getOrNull()?.let { parse(it) }
+            val decidedAt = SystemClock.elapsedRealtime()
             if (decision == null) {
                 Log.w(TAG, "step $step: no usable reply (${reply.exceptionOrNull()?.javaClass?.simpleName})")
                 if (reply.isFailure && ++badReplies >= 2) {
@@ -134,14 +170,16 @@ class ScreenAgent(
             }
 
             decision.str("note").takeIf { it.isNotBlank() && it !in notes }?.let { notes += it }
-            // Read before acting, while it is still on screen; the content itself is never logged.
-            // One by one: when the user says "bunu aç", the last one is the one they mean
-            val toRead = decision.strings("read").filter { it !in readAloud }
-            for (item in toRead) {
-                heard()?.let { return interrupted(it, goal) }
-                readAloud += item
-                say(item)
+            // The content itself is never logged. One by one: when the user says "bunu aç", the last
+            // one is the one they mean
+            val toRead = decision.strings("read").map(Tidy::spoken).filter { it.isNotEmpty() && it !in toBeRead }
+            if (toRead.isNotEmpty()) {
+                voice?.join() // at most one screen ahead of the voice
+                toBeRead += toRead
+                talk(toRead) { readAloud += it }
             }
+            // Scrolling on can't hurt what is being read; anything else waits for the voice
+            if (action !in BESIDE_VOICE) voice?.join()
             // The user may have started talking meanwhile: nothing is touched after that
             heard()?.let { return interrupted(it, goal) }
 
@@ -225,12 +263,12 @@ class ScreenAgent(
                                 )
                             }
                             // Confirmed: tap once, never retried automatically
-                            val ok = actions.tap(element)
+                            val ok = actions.tap(screen, element)
                             history += "$step. Onaylanan [${element.id}] \"${element.label}\" → ${if (ok) "dokunuldu" else "DOKUNULAMADI"}"
                             if (!ok) return done(false, "Onay verdin ama düğmeye basamadım; gönderilmedi.")
                         }
                         AgentSafety.Sensitive.NONE -> {
-                            val ok = actions.tap(element)
+                            val ok = actions.tap(screen, element)
                             history += "$step. Dokun [${element.id}] \"${element.label}\" → ${if (ok) "dokunuldu" else "dokunulamadı"}"
                         }
                     }
@@ -259,10 +297,11 @@ class ScreenAgent(
                         continue
                     }
                     val direction = ScrollDirection.from(decision.str("direction"))
-                    val ok = actions.scroll(screen, screen.find(decision.int("id")), direction)
-                    PanelControl.awaitQuiet()
-                    // A swipe at the last page "succeeds" too; tell the model what really happened
-                    val moved = ok && ScreenReader.read(service)?.scrolledSince(screen) == true
+                    // Tell the model what really happened, not that a finger moved
+                    val scrolled = actions.scroll(screen, screen.find(decision.int("id")), direction)
+                    val ok = scrolled.done
+                    val moved = scrolled.moved
+                    fresh = scrolled.after
                     history += "$step. Kaydır ${direction.spoken} → " + when {
                         moved -> "kaydırıldı"
                         ok -> "ekran değişmedi: bu yönün sonundasın. Aradığın görünmüyorsa ters yöne kaydır"
@@ -326,8 +365,10 @@ class ScreenAgent(
                     if (++badReplies >= 3) return done(false, "Ne yapacağıma karar veremedim, işlemi bıraktım.")
                 }
             }
-            PanelControl.awaitQuiet()
-            if (step % 4 == 0 && toRead.isEmpty()) decision.str("say").takeIf { it.isNotBlank() }?.let { say(it) }
+            if (fresh == null) fresh = PanelControl.awaitSettled(service, screen, expectChange = action !in STAYS)
+            if (step % 4 == 0 && toRead.isEmpty()) decision.str("say").takeIf { telling.worthSaying(it) }?.let { talk(listOf(it)) }
+            val handsMs = SystemClock.elapsedRealtime() - decidedAt
+            DiagLog.event("Agent", "step $step $action: model ${decidedAt - readAt} ms, phone $handsMs ms")
         }
         return done(false, "Çok fazla adım sürdü, yarıda bıraktım.")
     }
@@ -407,9 +448,9 @@ class ScreenAgent(
         append("ADIM: ").append(step).append('/').append(MAX_STEPS).append('\n')
         append("ÖNCEKİ ADIMLAR:\n")
         if (history.isEmpty()) append("(yok)\n") else told.render(history.takeLast(14)).forEach { append(it).append('\n') }
-        if (readAloud.isNotEmpty()) {
+        if (toBeRead.isNotEmpty()) {
             append("KULLANICIYA SESLİ OKUDUKLARIN (tekrar okuma):\n")
-            readAloud.takeLast(12).forEach { append("- ").append(it).append('\n') }
+            toBeRead.takeLast(12).forEach { append("- ").append(it).append('\n') }
         }
         if (notes.isNotEmpty()) {
             append("NOTLARIN:\n")
@@ -442,13 +483,16 @@ class ScreenAgent(
 
     companion object {
         private const val TAG = "ScreenAgent"
-        const val MAX_STEPS = 25
+        const val MAX_STEPS = 40
         /** Better a sentence about how far it got than one more tap nobody sees the result of. */
         private const val LAST_STEP = "BU SON ADIM: artık hiçbir şeye dokunamazsın. Hedef gerçekleştiyse done, " +
             "değilse fail ver ve summary'de nereye kadar geldiğini, ne kaldığını söyle."
         /** Steps after which the list on screen normally looks different. */
         private val TOUCHES = setOf("tap", "submit", "back")
-        /** Room for [MAX_STEPS] steps that each take up to 15 s of thinking. */
+        /** Steps that don't lead to another screen. */
+        private val STAYS = setOf("type", "slide", "wait")
+        private val BESIDE_VOICE = setOf("scroll", "look", "wait")
+        /** Whatever the number of steps: a step takes about 5 s, a hard one up to 15 s. */
         const val DEADLINE_MS = 400_000L
 
         /** True while an agent runs — the service then ignores audio focus loss from apps it opens. */
@@ -494,6 +538,12 @@ DOĞRU HEDEF:
 - Ad tam uymalı: "Ahmet" istendiyse "Ahmet Usta" ile "Ahmet Yılmaz" iki ayrı kişidir. Birden çok aday varsa ya da sadece benzeri varsa kendin seçme, ask_user ile adları söyleyip sor.
 - Bir şeye "yok" demeden önce listeyi sonuna kadar kaydır ya da uygulamanın aramasını kullan.
 - Arama alanına yazınca çıkan önerilerden tam uyana dokun; yoksa submit.
+- Web sitesinde adres çubuğuna yalnızca sitenin adresini yaz; filtreli ya da parametreli adres uydurma. Kullanıcının verdiği ölçütleri (fiyat, yer, tarih, özellik) sitenin kendi filtrelerinden seç, arama kelimesi olarak yazma. İç içe seçenekler adım adım açılır.
+- "Sonuç yok" ya da "bulunamadı" demeden önce ekrandaki filtrelerin gerçekten istenenler olduğunu gör. Eksik ya da yanlışsa düzelt; düzeltemezsen "yok" deme, hangi filtreyi uygulayamadığını söyle.
+- Filtre panelindeki değişiklik ancak paneldeki son düğmeye ("Uygula", ardından "Sonuçları Listele" gibi) basınca geçerli olur. Ondan önce adres çubuğundaki eski değere bakıp olmadı deme.
+- Bir arama kelimesini ya da filtreyi kaldırmak için alanına "text": "" ile type yap ve paneli onayla; varsa "Temizle" daha kolaydır.
+- Web sayfasında bir pencere ya da panel açıkken arkada kalan sayfanın öğeleri de listede olabilir ("arkada olabilir" yazar); onlara dokunma.
+- Adı yazmayan onay kutularının adları ekran görüntüsündedir: numarayı oradan eşleştir.
 - Hedefin istemediği hiçbir şeyi değiştirme. Hedef sadece bir şey öğrenmekse hiçbir şeye ekleme, silme, değiştirme yapma; cevabı ekrandaki gibi summary'de söyle.
 
 KULLANICIYA SOR (ask_user):
@@ -520,14 +570,17 @@ AYAR ÇUBUKLARI:
 - Telefonun yazı boyutu sayfasında değişiklik sayfadan çıkınca uygulanır: iş bitince bir kez back yap, sonra done de ve summary'de son değeri söyle.
 
 OKUMA VE NOT:
-- Sadece şu anki ekranı görürsün; önceki ekranların içeriği sende kalmaz. Kullanıcı bir şeyleri OKUMANI istediyse (başlıklar, yorumlar, haberler) her ekranda, kaydırmadan ÖNCE, o ekrandaki yeni içeriği "read" listesine yaz, her öğe ayrı bir metin (ör. ["Birinci başlık, kanal adı", "İkinci başlık, kanal adı"]): hemen sesli okunur. Yazıyı ekrandaki gibi aktar, yorum katma. Video için sadece başlık ve kanal adı yeter, reklamları, düğmeleri ve daha önce okuduklarını atla. Aynı cevapta aksiyonu da ver (ör. scroll).
-- Okuma işinde kullanıcı sayı vermediyse yaklaşık on öğe okuyunca done de; summary'de okuduklarını tekrarlama, "Devam etmemi ister misin?" diye sor. Okumadığın bir şeyi okudum deme.
-- Okunması istenmeyen ama sonra lazım olacak bilgiyi (karşılaştırma, arama sonucu) "note" alanına kısaca yaz.
+- Sadece şu anki ekranı görürsün; önceki ekranların içeriği sende kalmaz. Kullanıcı bir şeyleri OKUMANI istediyse (başlıklar, yorumlar, haberler) her ekranda, kaydırmadan ÖNCE, o ekrandaki yeni içeriği "read" listesine yaz, her öğe ayrı bir metin (ör. ["Birinci başlık, kanal adı", "İkinci başlık, kanal adı"]): hemen sesli okunur. Dinleyen biri için oku: yalnızca işine yarayanı, kısa ve doğal bir cümleyle söyle. Uydurma ve yorum katma. Her öğenin adı ve onu seçmekte işe yarayan bir iki bilgisi yeter (üründe fiyat, videoda kanal, haberde yalnızca başlık); adında zaten geçeni söyleme. Ekrandaki öğelerin çoğunda aynı yazan bilgi (aynı yer, aynı tarih, aynı marka) onları ayırmaz: hiçbirinde söyleme. Kayıt numarası, kod, tarih, rozet, puan, sayaç, bağlantı, reklam, düğme ve menüleri asla okuma. Kullanıcı neyin okunacağını söylediyse yalnızca onu oku. Daha önce okuduklarını atla. Aynı cevapta aksiyonu da ver (ör. scroll).
+- Hepsi istendiyse ("bütün", "tamamı", "hepsi", "sona kadar") önce listenin başına çık, sonra kaydırma "ekran değişmedi" diyene ya da liste bitene kadar oku, hiçbirini atlama; bilgisi kesik görünen öğeyi okumayı kaydırdıktan sonraya bırak.
+- Hepsi istenmediyse ve kullanıcı sayı vermediyse yaklaşık on öğe okuyunca done de; summary'de okuduklarını tekrarlama, "Devam etmemi ister misin?" diye sor. Okumadığın bir şeyi okudum deme.
+- Kullanıcı okumanı değil bir SONUÇ istediyse (ortalama, toplam, en ucuz, en yeni, kaç tane, karşılaştırma) "read" hep boş kalsın. Her ekranda gereken bilgiyi "note" alanına yaz (öğenin adı ve değeri), aynı öğeyi iki kez sayma, hepsini görünce hesapla ve yalnızca sonucu summary'de söyle.
+- Bulduğun öğeyi söylerken ekrandaki adını ve onu ötekilerden ayıran bilgiyi ver; hepsine uyan genel bir ad tek başına yetmez.
 
 BİTİRME VE KONUŞMA:
 - done demeden önce hedefin gerçekten ekranda gerçekleştiğini gör (ör. mesaj sohbette görünüyor, ayar açık görünüyor). Göremiyorsan summary'de "emin değilim" de.
 - Hedef bir videoyu, canlı yayını, müziği ya da radyoyu açmaksa ve şu an oynuyorsa done ile "playing": true ver; asistan konuşmadan kapanır, kullanıcı doğrudan onu dinler. Ana sayfadaki sessiz önizleme oynatma sayılmaz; diğer bütün işlerde false.
-- "say": kullanıcıyı bilgilendirmek için en fazla altı kelimelik durum (ör. "Ayarları açtım, ilerliyorum"); boş da olabilir.
+- "say": işin neresinde olduğunu söyleyen en fazla altı kelime (ör. "Siteyi açtım", "Tarihi seçiyorum"). Kullanıcı ekranı görmüyor: alan, panel, düğme, liste, kaydırma, filtre ekranı gibi ayrıntılar ve çözmeye çalıştığın aksaklıklar onu ilgilendirmez, bunları yazma. Söyleyecek önemli bir şey yoksa boş bırak.
+- "summary" ve "question" da öyle: sonucu ya da gereken bilgiyi günlük dille söyle ("Yarın için üç sefer var, ilki sabah dokuzda"). Nasıl yaptığını, hangi alanın ya da filtrenin takıldığını anlatma; bitmediyse yalnızca neyin yapılamadığını söyle ("Tarihi seçemedim").
 - Numara, paket adı, koordinat gibi teknik şeyleri summary, question veya say içinde söyleme.
         """.trimIndent()
     }

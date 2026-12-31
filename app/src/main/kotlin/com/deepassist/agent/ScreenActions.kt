@@ -10,6 +10,7 @@ import android.graphics.RectF
 import android.os.Build
 import android.os.Bundle
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import kotlin.coroutines.resume
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -19,21 +20,64 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * The agent's hands. Accessibility actions first (they hit the right view even
- * when something overlaps it); a gesture at the element's centre otherwise.
+ * when something overlaps it), a finger on web pages and where those don't work ([TapWay]).
  * Every function reports what really happened — the agent never assumes.
  */
 class ScreenActions(private val service: AccessibilityService, private val overlay: AgentOverlay) {
 
-    suspend fun tap(element: ScreenReader.Element): Boolean {
+    /** [done]: the gesture went out; [moved]: the content really did; [after]: the screen as it is now. */
+    class Scrolled(val done: Boolean, val moved: Boolean, val after: ScreenReader.Screen?)
+
+    private val way = TapWay()
+
+    /** Presses [element] of [screen] the way [TapWay] picks. */
+    suspend fun tap(screen: ScreenReader.Screen, element: ScreenReader.Element): Boolean {
+        val covered = element.web && TapWay.covered(
+            element.bounds.box(),
+            screen.elements.filter { it.id > element.id && it.clickable }.map { it.bounds.box() }
+        )
+        if (way.finger(screen.signature(), "${element.role} ${element.label} ${element.viewId}", element.web, covered)) {
+            return press(element)
+        }
         overlay.tap(element.bounds)
         delay(SHOW_BEFORE_TAP_MS) // the tap often changes the screen; let the mark be seen on this one
         val node = element.node.also { runCatching { it.refresh() } }
         clickableSelfOrAncestor(node)?.let { target ->
             if (target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
         }
-        val b = element.bounds
-        return gesture(Path().apply { moveTo(b.exactCenterX(), b.exactCenterY()) }, durationMs = 80)
+        return finger(element.bounds)
     }
+
+    /** A real touch in the middle of [element], where it is now: pages move while they load. */
+    private suspend fun press(element: ScreenReader.Element): Boolean {
+        val node = element.node
+        fun now() = Rect(element.bounds).also { if (runCatching { node.refresh() }.getOrDefault(false)) node.getBoundsInScreen(it) }
+        var bounds = now()
+        if (!reachable(bounds)) {
+            node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.id)
+            PanelControl.awaitQuiet()
+            bounds = now()
+            // Out of the finger's reach: the click needs no place on the screen
+            if (!reachable(bounds)) return clickableSelfOrAncestor(node)?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true
+        }
+        overlay.tap(bounds)
+        delay(SHOW_BEFORE_TAP_MS)
+        return finger(bounds)
+    }
+
+    private suspend fun finger(b: Rect) =
+        gesture(Path().apply { moveTo(b.exactCenterX(), b.exactCenterY()) }, durationMs = 80)
+
+    /** Whether the middle of [b] is on the screen and not under the keyboard. */
+    private fun reachable(b: Rect): Boolean {
+        val metrics = service.resources.displayMetrics
+        if (b.isEmpty || !Rect(0, 0, metrics.widthPixels, metrics.heightPixels).contains(b.centerX(), b.centerY())) return false
+        val keyboard = runCatching { service.windows }.getOrDefault(emptyList())
+            .firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD } ?: return true
+        return !Rect().also { keyboard.getBoundsInScreen(it) }.contains(b.centerX(), b.centerY())
+    }
+
+    private fun Rect.box() = TapWay.Box(left, top, right, bottom)
 
     /** Types [text] into a field and reads it back; false when the field didn't take it. */
     suspend fun type(element: ScreenReader.Element, text: String): Boolean {
@@ -72,7 +116,7 @@ class ScreenActions(private val service: AccessibilityService, private val overl
      * means down in most lists, and on the home screen a vertical move opens the app
      * drawer instead of turning the page.
      */
-    suspend fun scroll(screen: ScreenReader.Screen, element: ScreenReader.Element?, direction: ScrollDirection): Boolean {
+    suspend fun scroll(screen: ScreenReader.Screen, element: ScreenReader.Element?, direction: ScrollDirection): Scrolled {
         val metrics = service.resources.displayMetrics
         val target = element?.takeIf { it.scrollable }
             ?: if (direction.horizontal) null
@@ -90,17 +134,20 @@ class ScreenActions(private val service: AccessibilityService, private val overl
             val action = nodeScrollAction(target.node, direction)
             if (action != null && target.node.performAction(action)) {
                 // Nested lists (HyperOS Settings, YouTube): the outer one accepts the action and nothing moves
-                PanelControl.awaitQuiet()
-                if (ScreenReader.read(service)?.scrolledSince(screen) == true) return true
+                val after = PanelControl.awaitSettled(service, screen, expectChange = false)
+                if (after?.scrolledSince(screen) == true) return Scrolled(done = true, moved = true, after = after)
             }
         }
-        return gesture(
+        val done = gesture(
             Path().apply {
                 moveTo(line.fromX, line.fromY)
                 lineTo(line.toX, line.toY)
             },
             durationMs = 350
         )
+        val after = PanelControl.awaitSettled(service, screen, expectChange = false)
+        // A swipe at the last page "succeeds" too
+        return Scrolled(done, moved = done && after?.scrolledSince(screen) == true, after = after)
     }
 
     /**

@@ -21,8 +21,9 @@ class ReadScreenTool(private val llm: LlmClient) : Tool() {
 
     override val name = "read_screen"
     override val description =
-        "Telefonun ekranında şu an ne olduğunu okur: açık uygulama, yazılar, uyarılar, butonlar. " +
+        "Telefonun ekranında şu an GÖRÜNEN kısmı okur, kaydırmaz: açık uygulama, yazılar, uyarılar, butonlar. " +
             "'Ekranda ne var', 'ekranda ne yazıyor', 'bu uyarı ne diyor', 'hangi uygulama açık' gibi isteklerde kullan. " +
+            "Bir listenin ya da sayfanın bütünü istenirse ('hepsini oku', 'tamamını oku', 'devamını oku') bunu değil use_phone kullan. " +
             "Kameradaki nesneler için değil (onun için look_with_camera)."
     override val parameters = mapOf(
         "question" to ToolProperty(
@@ -53,7 +54,9 @@ class ReadScreenTool(private val llm: LlmClient) : Tool() {
                 return ToolResult(
                     success = true,
                     data = "EKRAN İÇERİĞİ (köşeli parantezli numaraları, rol adlarını ve paket adını kullanıcıya söyleme; " +
-                        "sorusuna göre doğal dille özetle ya da ilgili yazıyı oku):\n" + screen.describe()
+                        "sorusuna göre doğal dille özetle ya da ilgili yazıyı oku" +
+                        (if (screen.goesOn) "; bu yalnızca görünen kısım, aşağıda devamı olabilir: kullanıcı hepsini istediyse okumadan use_phone çağır"
+                        else "") + "):\n" + screen.describe()
                 )
             }
             // Little structure: look at a screenshot instead (memory only)

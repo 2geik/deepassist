@@ -40,8 +40,12 @@ object ScreenReader {
         val viewId: String?,
         val node: AccessibilityNodeInfo,
         /** A setting bar; [value] is then its position ("%40"), or null when the app doesn't tell. */
-        val slider: Boolean = false
+        val slider: Boolean = false,
+        /** Inside a web page. */
+        val web: Boolean = false
     ) {
+        /** A sheet that comes later in the page lies over it, as far as the list can tell. */
+        var behind = false
         val actionable: Boolean get() = clickable || editable || scrollable || checkable || slider
 
         fun line(): String = buildString {
@@ -52,6 +56,7 @@ object ScreenReader {
             val flags = buildList {
                 if (checkable) add(if (checked) "açık" else "kapalı")
                 if (selected) add("seçili")
+                if (behind) add("arkada olabilir")
                 if (focused && editable) add("odakta")
                 if (password) add("şifre alanı")
                 if (scrollable) add("kaydırılabilir")
@@ -77,6 +82,12 @@ object ScreenReader {
         /** A bar whose position only the picture shows. */
         val hiddenSlider: Boolean get() = elements.any { it.slider && it.value == null }
 
+        /** Boxes to tick whose names only the picture shows. */
+        val unnamedBoxes: Boolean get() = elements.count { it.checkable && it.label.isBlank() } >= 2
+
+        /** A list or a page that may hold more than what shows. */
+        val goesOn: Boolean get() = truncated || elements.any { it.scrollable && it.bounds.height() > it.bounds.width() / 2 }
+
         fun find(id: Int): Element? = elements.firstOrNull { it.id == id }
 
         /** [old] from an earlier reading, as it is now. */
@@ -100,6 +111,9 @@ object ScreenReader {
         fun scrolledSince(before: Screen): Boolean =
             packageName != before.packageName || ScrollCheck.moved(before.placed(), placed())
 
+        /** For [Settling]. */
+        fun look() = Settling.Look(elements.map { "${it.label}@${it.bounds.left / 8},${it.bounds.top / 8}" }.toSet(), signature(), poor)
+
         private fun placed() = elements.map { ScrollCheck.Placed(it.label, it.bounds.left, it.bounds.top) }
     }
 
@@ -111,6 +125,7 @@ object ScreenReader {
         val screenHeight = service.resources.displayMetrics.heightPixels
         var keyboard = false
         var best: AccessibilityWindowInfo? = null
+        var inUse: AccessibilityWindowInfo? = null
         for (window in runCatching { service.windows }.getOrDefault(emptyList())) {
             when (window.type) {
                 AccessibilityWindowInfo.TYPE_INPUT_METHOD -> {
@@ -126,12 +141,18 @@ object ScreenReader {
             // Status and navigation bars are system windows too; the shade and dialogs are big
             if (window.type == AccessibilityWindowInfo.TYPE_SYSTEM && bounds.height() < screenHeight * 0.3) continue
             if (best == null || window.layer > best.layer) best = window
+            if (window.isFocused) inUse = window
         }
         val root = best?.root ?: service.rootInActiveWindow?.takeIf { it.packageName?.toString() != own } ?: return null
         val pkg = root.packageName?.toString().orEmpty()
 
         val builder = Builder(service.resources.displayMetrics.widthPixels, AgentSafety.isSettingsApp(pkg))
         builder.visit(root, depth = 0, mergedIntoParent = false)
+        // A tip bubble floats over the app without taking it over: what is under it still works
+        // (Chrome's hid a whole page). A dialog has the focus itself, and nothing below it counts
+        inUse?.takeIf { it.id != best?.id && best?.isFocused == false }?.root?.takeIf { it.packageName?.toString() == pkg }
+            ?.let { builder.visit(it, depth = 0, mergedIntoParent = false) }
+        markBehind(builder.elements)
         return Screen(
             packageName = pkg,
             appName = appLabel(service, pkg),
@@ -142,13 +163,29 @@ object ScreenReader {
         )
     }
 
+    /**
+     * A page keeps what its open sheet covers in the list, looking as usable as the rest. The sheet is
+     * told by a scrolling area over most of the page that comes after them.
+     */
+    private fun markBehind(elements: List<Element>) {
+        val page = elements.firstOrNull { it.web } ?: return
+        val area = page.bounds.width().toLong() * page.bounds.height()
+        val sheet = elements.lastOrNull {
+            it.web && it !== page && it.scrollable && it.bounds.width().toLong() * it.bounds.height() > area * 0.6
+        } ?: return
+        elements.takeWhile { it !== sheet }.forEach {
+            if (it.web && !it.bounds.contains(sheet.bounds) && sheet.bounds.contains(it.bounds.centerX(), it.bounds.centerY())) it.behind = true
+        }
+    }
+
     private class Builder(private val screenWidth: Int, private val inSettings: Boolean) {
         val elements = mutableListOf<Element>()
         var truncated = false
         var web = false
         private var visited = 0
+        private var addingInPage = false
 
-        fun visit(node: AccessibilityNodeInfo, depth: Int, mergedIntoParent: Boolean) {
+        fun visit(node: AccessibilityNodeInfo, depth: Int, mergedIntoParent: Boolean, parentInPage: Boolean = false, said: String = "") {
             if (depth > 45 || ++visited > MAX_NODES) {
                 truncated = true
                 return
@@ -156,7 +193,9 @@ object ScreenReader {
             if (!node.isVisibleToUser) return
             val cls = node.className?.toString().orEmpty()
             if (Build.VERSION.SDK_INT < 33 && cls.contains("SeekBar")) runCatching { node.refresh() }
-            if (cls.contains("WebView")) web = true
+            val inPage = parentInPage || cls.contains("WebView")
+            if (inPage) web = true
+            addingInPage = inPage
             val text = node.text?.toString()?.trim().orEmpty()
             val desc = node.contentDescription?.toString()?.trim().orEmpty()
             val hint = node.hintText?.toString()?.trim().orEmpty()
@@ -164,6 +203,7 @@ object ScreenReader {
                 node.isScrollable || node.isCheckable
 
             var childrenMerged = mergedIntoParent
+            var saidHere = said // the label this one stands in: its own text needn't be listed again
             val bar = sliderLabel(node, cls, text, desc)
             if (bar != null) {
                 val position = node.rangeInfo?.let { Sliders.percentOf(it.current, it.min, it.max) }
@@ -178,14 +218,20 @@ object ScreenReader {
                     label = childText(node, limit = 4)
                     childrenMerged = label.isNotBlank()
                 }
+                // A page's tick box and its name are often neighbours, the box itself saying nothing
+                if (label.isBlank() && inPage && node.isCheckable) {
+                    label = node.parent?.takeIf { it.childCount <= 4 }?.let { childText(it, limit = 2) }.orEmpty()
+                }
+                if (inPage) label = Tidy.label(label)
                 add(node, cls, label.take(90), value = if (node.isEditable) text else null)
-            } else if (!mergedIntoParent && (text.isNotBlank() || desc.isNotBlank())) {
+                if (inPage && !node.isScrollable) saidHere = label.take(90)
+            } else if (!mergedIntoParent && (text.isNotBlank() || desc.isNotBlank()) && text.ifBlank { desc } !in said) {
                 val role = if (cls.contains("Image")) "Görsel" else "Metin"
                 add(node, cls, (if (text.isNotBlank()) text else desc).take(220), value = null, forcedRole = role)
             }
             for (i in 0 until node.childCount) {
                 val child = node.getChild(i) ?: continue
-                visit(child, depth + 1, childrenMerged)
+                visit(child, depth + 1, childrenMerged, inPage, saidHere)
             }
         }
 
@@ -225,7 +271,8 @@ object ScreenReader {
                 bounds = bounds,
                 viewId = node.viewIdResourceName,
                 node = node,
-                slider = slider
+                slider = slider,
+                web = addingInPage
             )
         }
 
