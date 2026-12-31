@@ -277,6 +277,9 @@ class EmaTts(private val context: Context, cacheDir: File? = null) {
             if (stopRequested) return Outcome.STOPPED
             if (!played) return if (failureCheck?.invoke() != null) Outcome.FAILED else Outcome.PLAYED
             drain(track, frames)
+            // Heard as a stutter: the phone was too busy to make the next window in time
+            val gaps = runCatching { track.underrunCount }.getOrDefault(0)
+            if (gaps > 0) DiagLog.event("Speech", "EMA ran dry $gaps times in ${frames / SAMPLE_RATE} s")
             return if (stopRequested) Outcome.STOPPED else Outcome.PLAYED
         } finally {
             runCatching { track.release() }
@@ -299,7 +302,11 @@ class EmaTts(private val context: Context, cacheDir: File? = null) {
     private fun write(t: AudioTrack, data: ByteArray): Boolean {
         var written = 0
         while (written < data.size) {
-            val n = t.write(data, written, data.size - written)
+            val n = try {
+                t.write(data, written, data.size - written)
+            } catch (e: IllegalStateException) {
+                return false // stop() released it a moment ago: the voice was cut, nothing went wrong
+            }
             if (n <= 0) return false
             written += n
         }
