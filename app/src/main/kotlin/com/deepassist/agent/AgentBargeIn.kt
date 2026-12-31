@@ -25,7 +25,7 @@ class AgentBargeIn(
 ) {
 
     interface Hooks {
-        /** Barge-in needs the realtime recognizer; without it the agent works as before. */
+        /** Barge-in needs the recognizer on the phone; without it the agent works as before. */
         fun usable(): Boolean
 
         /** Another app is playing sound that the microphone may pick up. */
@@ -88,7 +88,7 @@ class AgentBargeIn(
                     hooks.onFalseAlarm()
                     state.value = State.Quiet
                 }
-                // The socket may close on a long, quiet run: open it again
+                // Another app may take the microphone for a while: try again
                 if (result is SttResult.Unavailable) failures++
                 delay(RETRY_MS)
             }

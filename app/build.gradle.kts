@@ -64,6 +64,8 @@ android {
     androidResources {
         // EMA's ONNX models are copied out of the APK once and memory-mapped from there
         noCompress += "onnx"
+        // TinyASR's model is mapped straight from the APK, never copied
+        noCompress += "tzf"
     }
 
     testOptions {

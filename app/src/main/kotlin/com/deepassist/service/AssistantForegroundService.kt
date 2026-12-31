@@ -37,10 +37,14 @@ import com.deepassist.speech.AndroidTts
 import com.deepassist.speech.Earcons
 import com.deepassist.speech.EchoFilter
 import com.deepassist.speech.AndroidStt
-import com.deepassist.speech.MetaStt
+import com.deepassist.speech.ExpectedWords
+import com.deepassist.speech.LocalStt
+import com.deepassist.speech.Mic
+import com.deepassist.speech.Microphone
 import com.deepassist.speech.EmaTts
 import com.deepassist.speech.SpeechText
 import com.deepassist.speech.SttResult
+import com.deepassist.speech.TinyAsr
 import com.deepassist.speech.WrittenAnswer
 import com.deepassist.agent.AgentBargeIn
 import com.deepassist.agent.ScreenAgent
@@ -106,15 +110,16 @@ class AssistantForegroundService : Service() {
     private lateinit var androidTts: AndroidTts
     private lateinit var earcons: Earcons
 
-    // STT: Meta Muse Voice Transcribe (realtime), Android's SpeechRecognizer as fallback
-    private lateinit var metaStt: MetaStt
+    // STT: TinyASR on the phone, Android's SpeechRecognizer as fallback
+    private lateinit var tinyAsr: TinyAsr
+    private lateinit var localStt: LocalStt
     private lateinit var androidStt: AndroidStt
 
     // A fallback, once taken, holds for the rest of the session so the voice and the
     // recognizer don't switch back and forth; across sessions for FALLBACK_HOLD_MS
-    @Volatile private var sttOnDevice = false
+    @Volatile private var sttOnAndroid = false
     @Volatile private var ttsOnDevice = false
-    @Volatile private var metaDownUntil = 0L
+    @Volatile private var sttDownUntil = 0L
     @Volatile private var emaDownUntil = 0L
 
     /** Paid accounts that reported running out of credit and are still to be told out loud. */
@@ -142,6 +147,7 @@ class AssistantForegroundService : Service() {
     @Volatile private var waitingPaused = false
     private var screenOffReceiver: BroadcastReceiver? = null
     @Volatile private var hadError = false
+    @Volatile private var sttReleaseJob: Job? = null
 
     // The final answer is being spoken; the user may cut it short and talk instead
     @Volatile private var answerSpeaking = false
@@ -183,7 +189,8 @@ class AssistantForegroundService : Service() {
         emaTts.warmUp() // the model takes about 3 s to load; keep it for the life of the service
         androidTts = AndroidTts(this)
         earcons = Earcons(this)
-        metaStt = MetaStt { secureStore.metaApiKey }
+        tinyAsr = TinyAsr(applicationContext).apply { phrases = { ExpectedWords.load(applicationContext) } }
+        localStt = LocalStt(tinyAsr) { (if (BuildConfig.DEBUG) debugMicrophone?.invoke() else null) ?: Mic.open() }
         androidStt = AndroidStt(this)
         toolRegistry = ToolRegistry({ question -> askUser(question) }, llm)
         Tool.playEarcon = { earcons.play(it) }
@@ -274,6 +281,8 @@ class AssistantForegroundService : Service() {
             endCurrentSession()
         }
         val generation = sessionGeneration.incrementAndGet()
+        sttReleaseJob?.cancel()
+        tinyAsr.warmUp() // a no-op while it is still loaded
         listening.set(true)
         processing.set(true)
         uiHandedOff = false
@@ -294,7 +303,7 @@ class AssistantForegroundService : Service() {
                 currentChatId = resumeChatId
                 lastAnswerCutShort = false
                 bargedInText = null
-                sttOnDevice = false
+                sttOnAndroid = false
                 ttsOnDevice = false
                 Net.prefetch(*Net.API_HOSTS)
                 emaTts.warmUp() // a no-op once loaded
@@ -426,6 +435,7 @@ class AssistantForegroundService : Service() {
                     currentChatId = null
                     if (!hadError) updateNotification(computeStatusText())
                     hadError = false
+                    releaseSttLater()
                 }
                 wakeLock?.let { runCatching { it.release() } }
                 // Learn durable facts from this session in the background, however it ended
@@ -446,10 +456,10 @@ class AssistantForegroundService : Service() {
     // ==================================================================
 
     /**
-     * One listening turn, for requests and for ask_user answers: Meta's realtime
-     * recognizer, or Android's SpeechRecognizer when Meta is unavailable. After a Meta
-     * failure the session stays on Android (no switching back and forth), and the
-     * next sessions skip Meta for [FALLBACK_HOLD_MS].
+     * One listening turn, for requests and for ask_user answers: the recognizer on the
+     * phone, or Android's SpeechRecognizer when it fails. After a failure the session
+     * stays on Android (no switching back and forth), and so do the next sessions for
+     * [FALLBACK_HOLD_MS].
      *
      * @param onPartial live transcript for the panel; null for ask_user answers.
      */
@@ -457,13 +467,13 @@ class AssistantForegroundService : Service() {
         if (!PermissionsHelper.hasMicrophone(this)) return null
         val partial: (String) -> Unit = { text -> onPartial?.invoke(text) }
 
-        if (metaUsable()) {
-            when (val result = metaStt.listen(partial, onSpeechEnd = { speechEnded() })) {
+        if (sttUsable()) {
+            when (val result = localStt.listen(partial, onSpeechEnd = { speechEnded() })) {
                 is SttResult.Final -> return result.text
                 is SttResult.NoSpeech -> return null
                 is SttResult.Unavailable -> {
-                    sttOnDevice = true
-                    metaDownUntil = SystemClock.elapsedRealtime() + FALLBACK_HOLD_MS
+                    sttOnAndroid = true
+                    sttDownUntil = SystemClock.elapsedRealtime() + FALLBACK_HOLD_MS
                     DiagLog.event("Speech", "STT fallback android")
                     // Android's recognizer plays its own start sound: that asks for the words again
                 }
@@ -478,14 +488,22 @@ class AssistantForegroundService : Service() {
         }
     }
 
-    private fun metaUsable(): Boolean =
-        secureStore.hasMetaKey() && !sttOnDevice &&
-            SystemClock.elapsedRealtime() >= metaDownUntil &&
+    private fun sttUsable(): Boolean =
+        !sttOnAndroid && tinyAsr.usable && SystemClock.elapsedRealtime() >= sttDownUntil &&
             !(BuildConfig.DEBUG && debugSttMode == SPEECH_MODE_ANDROID)
 
     private fun emaUsable(): Boolean =
         !ttsOnDevice && SystemClock.elapsedRealtime() >= emaDownUntil &&
             !(BuildConfig.DEBUG && debugTtsMode == SPEECH_MODE_ANDROID)
+
+    /** Gives the recognizer's memory back once nobody has talked for a while. */
+    private fun releaseSttLater() {
+        sttReleaseJob?.cancel()
+        sttReleaseJob = serviceScope.launch {
+            delay(STT_KEEP_MS)
+            tinyAsr.release()
+        }
+    }
 
     /**
      * The microphone stopped because the user is done: the "listening ended" chime,
@@ -1045,7 +1063,7 @@ class AssistantForegroundService : Service() {
                     // Short answers end before anyone could cut in
                     if (!speech.reaches(BARGE_IN_MIN_CHARS)) return@async null
                     echo.update(speech.state.value.text)
-                    metaStt.listen(
+                    localStt.listen(
                         onPartial = { partial -> overlayUserPartial(partial) },
                         onSpeechEnd = { speechEnded() },
                         echo = echo,
@@ -1093,13 +1111,13 @@ class AssistantForegroundService : Service() {
 
     /** The user talking over the screen agent, see [AgentBargeIn]. */
     private val agentBargeInHooks = object : AgentBargeIn.Hooks {
-        override fun usable() = metaUsable() && PermissionsHelper.hasMicrophone(this@AssistantForegroundService)
+        override fun usable() = sttUsable() && PermissionsHelper.hasMicrophone(this@AssistantForegroundService)
 
         // The agent works without a sound of its own, so any music is another app's
         override fun mediaPlaying() =
             (getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.isMusicActive == true
 
-        override suspend fun listen(echo: EchoFilter, onTalking: () -> Unit) = metaStt.listen(
+        override suspend fun listen(echo: EchoFilter, onTalking: () -> Unit) = localStt.listen(
             onPartial = { },
             onSpeechEnd = { speechEnded() },
             echo = echo,
@@ -1125,7 +1143,7 @@ class AssistantForegroundService : Service() {
     /** Android's recognizer can't run beside the voice. */
     private fun bargeInUsable(): Boolean =
         secureStore.voiceResponseEnabled &&
-            metaUsable() && PermissionsHelper.hasMicrophone(this)
+            sttUsable() && PermissionsHelper.hasMicrophone(this)
 
     /**
      * Cuts the answer being read out with the assist gesture. The session then
@@ -1362,7 +1380,7 @@ class AssistantForegroundService : Service() {
         VoiceActivity.set(VoiceActivity.Phase.LISTENING)
         Haptics.listenStart(this)
         // Android's recognizer (the fallback) plays its own start sound
-        if (metaUsable()) earcon(open = true)
+        if (sttUsable()) earcon(open = true)
     }
 
     private fun earcon(open: Boolean) {
@@ -1573,7 +1591,14 @@ class AssistantForegroundService : Service() {
         runCatching { androidTts.shutdown() }
         earcons.release()
         serviceScope.cancel()
+        tinyAsr.release()
         super.onDestroy()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        // The phone is short of memory: the recognizer is quick to load again
+        if (level >= TRIM_MEMORY_BACKGROUND && !sessionActive) tinyAsr.release()
     }
 
     companion object {
@@ -1592,12 +1617,16 @@ class AssistantForegroundService : Service() {
         const val SPEECH_MODE_AUTO = "auto"
         const val SPEECH_MODE_ANDROID = "android"
 
-        /** Debug builds: "android" uses Android's recognizer / voice even when the cloud works. */
+        /** Debug builds: "android" uses Android's recognizer / voice even when ours work. */
         @Volatile
         var debugSttMode = SPEECH_MODE_AUTO
 
         @Volatile
         var debugTtsMode = SPEECH_MODE_AUTO
+
+        /** Debug builds: recordings heard instead of the microphone; null for the real one. */
+        @Volatile
+        var debugMicrophone: (() -> Microphone?)? = null
 
         private const val TAG = "AssistantFgs"
 
@@ -1647,8 +1676,13 @@ class AssistantForegroundService : Service() {
 
         private const val MAX_TOOL_ROUNDS = 6
         private const val MAX_CONVERSATION_TURNS = 50
-        private const val ASK_USER_TIMEOUT_MS = 30_000L
-        /** After a Meta STT / EMA failure, the next sessions start on Android's for this long. */
+        /** Longer than the longest listen: a message may be dictated as an answer. */
+        private const val ASK_USER_TIMEOUT_MS = 60_000L
+
+        /** The recognizer stays loaded this long after a session, for the next one. */
+        private const val STT_KEEP_MS = 5 * 60 * 1000L
+
+        /** After a STT / EMA failure, the next sessions start on Android's for this long. */
         private const val FALLBACK_HOLD_MS = 2 * 60 * 1000L
 
         private const val PREVIOUS_SESSION_JOIN_MS = 2_000L

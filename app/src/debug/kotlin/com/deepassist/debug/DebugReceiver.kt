@@ -17,6 +17,7 @@ import com.deepassist.service.AccessibilitySvc
 import com.deepassist.service.AssistantForegroundService
 import com.deepassist.service.OverlayService
 import com.deepassist.service.VoiceActivity
+import com.deepassist.speech.Mic
 import com.deepassist.util.DiagLog
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.delay
@@ -38,7 +39,13 @@ import kotlinx.coroutines.launch
  *   adb shell am broadcast -p com.deepassist -a com.deepassist.DEBUG_TTS --es mode android
  *
  * use Android's recognizer / voice (the fallbacks) until the process restarts;
- * "auto" goes back to Meta STT / EMA.
+ * "auto" goes back to TinyASR / EMA.
+ *
+ *   adb shell am broadcast -p com.deepassist -a com.deepassist.DEBUG_HEAR --es files a.wav,b.wav --el delay 500
+ *
+ * the next listens hear these recordings (16 kHz mono PCM16, in the app's files/hear/) instead of the
+ * microphone, one each, starting after the delay (ms) and followed by silence. With --ez mix true they
+ * are added to what the microphone hears: somebody talking over the assistant's real voice.
  *
  *   adb shell am broadcast -p com.deepassist -a com.deepassist.DEBUG_UI --es state listening
  *
@@ -79,6 +86,16 @@ class DebugReceiver : BroadcastReceiver() {
                     AssistantForegroundService.debugTtsMode = mode
                 }
                 DiagLog.event("Debug", "${intent.action?.substringAfterLast('.')} $mode")
+            }
+            ACTION_DEBUG_HEAR -> {
+                val files = intent.getStringExtra("files").orEmpty().split(',').filter { it.isNotBlank() }
+                val recordings = java.util.concurrent.ConcurrentLinkedQueue(files.map { java.io.File(context.filesDir, "hear/$it") })
+                val delayMs = intent.getLongExtra("delay", 500L)
+                val mix = intent.getBooleanExtra("mix", false)
+                AssistantForegroundService.debugMicrophone = {
+                    recordings.poll()?.let { WavMicrophone(it, delayMs, if (mix) Mic.open() else null) }
+                }
+                DiagLog.event("Debug", "hear ${files.size} recordings, mix=$mix")
             }
             ACTION_DEBUG_UI -> showSample(context.applicationContext, intent.getStringExtra("state").orEmpty())
             ACTION_MERGE_MEMORY -> {
@@ -177,6 +194,7 @@ class DebugReceiver : BroadcastReceiver() {
         const val ACTION_MERGE_MEMORY = "com.deepassist.MERGE_MEMORY"
         const val ACTION_FORGET_MEMORY = "com.deepassist.FORGET_MEMORY"
         const val ACTION_DEBUG_UI = "com.deepassist.DEBUG_UI"
+        const val ACTION_DEBUG_HEAR = "com.deepassist.DEBUG_HEAR"
         const val ACTION_DUMP_SCREEN = "com.deepassist.DUMP_SCREEN"
         const val ACTION_DEBUG_STT = "com.deepassist.DEBUG_STT"
         const val ACTION_DEBUG_TTS = "com.deepassist.DEBUG_TTS"

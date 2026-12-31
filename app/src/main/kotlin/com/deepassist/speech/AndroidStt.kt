@@ -25,9 +25,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * Android's own [SpeechRecognizer] — the fallback when Meta's realtime STT is
- * unavailable (bad key, no connection, service error). Returns the same
- * [SttResult] as [MetaStt] so the orchestrator treats both alike.
+ * Android's own [SpeechRecognizer] — the fallback when the recognizer on the
+ * phone can't run (model not loaded, a runtime error). Returns the same
+ * [SttResult] as [LocalStt] so the orchestrator treats both alike.
  *
  * Recognizer choice: the on-device recognizer when it has Turkish, otherwise an
  * installed [RecognitionService] picked by component. The default recognizer is
@@ -172,7 +172,7 @@ class AndroidStt(context: Context) {
 
                         override fun onEvent(eventType: Int, params: Bundle?) {}
                     })
-                    // Same limits as MetaStt: 6 s to start talking, 15 s in all
+                    // Limits for this recognizer: 6 s to start talking, 15 s in all
                     timers += launch {
                         delay(NO_SPEECH_TIMEOUT_MS)
                         if (!heardSpeech) finish(Attempt(SttResult.NoSpeech))

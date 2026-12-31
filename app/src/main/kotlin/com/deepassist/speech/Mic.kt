@@ -6,72 +6,83 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 
-/** Microphone capture as 24 kHz mono PCM16, the format the realtime STT expects. */
-object Mic {
+/** 16 kHz mono PCM16 in frames of 40 ms, what the recognizer takes. */
+interface Microphone {
+    /** The next frame; null once there is no more. */
+    fun read(): ShortArray?
 
-    const val RATE = 24_000
+    fun stop()
+    fun release()
+}
 
-    /** Records at 24 kHz, or at 48 kHz and decimates; echo cancelling when the phone has it. */
-    @SuppressLint("MissingPermission")
-    fun create(): AudioRecord? {
-        for (rate in intArrayOf(24_000, 48_000)) {
-            val minBuf = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-            if (minBuf <= 0) continue
+/** The phone's microphone, echo cancelling when the phone has it. */
+class Mic private constructor(private val recorder: AudioRecord) : Microphone {
+
+    private var started = false
+
+    override fun read(): ShortArray? {
+        if (!started) {
+            recorder.startRecording()
+            started = true
+        }
+        val frame = ShortArray(FRAME)
+        var filled = 0
+        while (filled < FRAME) {
+            val n = recorder.read(frame, filled, FRAME - filled)
+            if (n <= 0) return null
+            filled += n
+        }
+        return frame
+    }
+
+    override fun stop() {
+        runCatching { recorder.stop() }
+    }
+
+    override fun release() {
+        runCatching { recorder.release() }
+    }
+
+    companion object {
+        const val RATE = 16_000
+        const val FRAME = RATE * ListenPlan.FRAME_MS / 1000
+
+        /** Null when the microphone can't be had. */
+        @SuppressLint("MissingPermission")
+        fun open(): Microphone? {
+            val minBuf = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+            if (minBuf <= 0) return null
             val rec = try {
                 AudioRecord(
                     MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                    rate,
+                    RATE,
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT,
-                    maxOf(minBuf * 2, rate)
+                    // A second: the phone may be busy speaking when it should be reading
+                    maxOf(minBuf * 2, RATE * 2)
                 )
             } catch (e: Exception) {
-                null
+                return null
             }
-            if (rec != null && rec.state == AudioRecord.STATE_INITIALIZED) {
-                runCatching {
-                    if (AcousticEchoCanceler.isAvailable()) {
-                        AcousticEchoCanceler.create(rec.audioSessionId)?.enabled = true
-                    }
+            if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                rec.release()
+                return null
+            }
+            runCatching {
+                if (AcousticEchoCanceler.isAvailable()) {
+                    AcousticEchoCanceler.create(rec.audioSessionId)?.enabled = true
                 }
-                return rec
             }
-            rec?.release()
+            return Mic(rec)
         }
-        return null
-    }
 
-    /** One chunk read at [nativeRate] → 24 kHz little-endian PCM16 bytes. */
-    fun to24kBytes(buf: ShortArray, read: Int, nativeRate: Int): ByteArray {
-        if (nativeRate == 48_000) {
-            val out = ShortArray(read / 2)
-            var j = 0
-            var i = 0
-            while (i + 1 < read) {
-                out[j++] = ((buf[i].toInt() + buf[i + 1].toInt()) / 2).toShort()
-                i += 2
+        fun peak(buf: ShortArray, read: Int): Int {
+            var peak = 0
+            for (i in 0 until read) {
+                val a = kotlin.math.abs(buf[i].toInt())
+                if (a > peak) peak = a
             }
-            return toBytes(out, j)
+            return peak
         }
-        return toBytes(buf, read)
-    }
-
-    fun peak(buf: ShortArray, read: Int): Int {
-        var peak = 0
-        for (i in 0 until read) {
-            val a = kotlin.math.abs(buf[i].toInt())
-            if (a > peak) peak = a
-        }
-        return peak
-    }
-
-    private fun toBytes(buf: ShortArray, count: Int): ByteArray {
-        val bytes = ByteArray(count * 2)
-        for (i in 0 until count) {
-            val s = buf[i].toInt()
-            bytes[i * 2] = (s and 0xFF).toByte()
-            bytes[i * 2 + 1] = ((s shr 8) and 0xFF).toByte()
-        }
-        return bytes
     }
 }

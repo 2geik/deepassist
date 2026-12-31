@@ -84,7 +84,7 @@ class ChatProvider(
     val agentExtras: Map<String, Any> = emptyMap()
 ) {
     companion object {
-        /** Meta Muse Ember 1.1 on the Meta Model API (same key as Meta STT). */
+        /** Meta Muse Ember 1.1 on the Meta Model API. */
         val MUSE = ChatProvider(
             name = "muse",
             account = CreditWatch.Account.META,

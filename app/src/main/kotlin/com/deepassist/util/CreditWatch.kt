@@ -12,7 +12,7 @@ package com.deepassist.util
  */
 object CreditWatch {
 
-    /** A paid account. Meta STT and Muse Ember share one Meta account. */
+    /** A paid account: Meta for Muse Ember. */
     enum class Account { META, DEEPSEEK }
 
     @Volatile var listener: ((Account) -> Unit)? = null
