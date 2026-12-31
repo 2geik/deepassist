@@ -49,7 +49,8 @@ class WrittenAnswer {
     private val raw = StringBuilder()
     private var given = 0
 
-    val written: String get() = raw.toString().trim()
+    /** For the model's own history; a time left spelled out there would be copied later. */
+    val written: String get() = ClockText.fix(raw.toString().trim())
 
     /** Adds what just arrived; returns the sentences it completed, null when none. */
     fun add(delta: String): String? {
@@ -122,13 +123,14 @@ class WrittenAnswer {
         private val BLANKS = Regex("[ \\t]+")
         private val SPACES = Regex("\\s+")
 
-        /** Written answer to plain words: no markdown, links by their name only. */
+        /** Written answer to plain words: no markdown, links by their name only, times as 15:49. */
         fun clean(text: String): String = text
             .replace(CODE, " ")
             .replace(LINK, "$1")
             .replace(MARKS, "")
             .replace(BLANKS, " ")
             .trim()
+            .let(ClockText::fix)
 
         private fun openFence(text: String): Boolean = text.split(FENCE).size % 2 == 0
 

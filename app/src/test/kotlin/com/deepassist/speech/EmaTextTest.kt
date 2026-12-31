@@ -25,6 +25,8 @@ class EmaTextTest {
     fun writtenTextIsReadAloud() {
         assertEquals("saat on altı otuz dört.", EmaText.spoken("Saat 16:32 değil, 16:34."
             .replace("16:32 değil, ", "")))
+        assertEquals("saat on beş kırk sekiz.", EmaText.spoken("Saat 15:48."))
+        assertEquals("saat on beş kırk sekiz'de, dokuz beş'te ya da on yedi'de.", EmaText.spoken("Saat 15:48'de, 09:05'te ya da 17:00'de."))
         assertEquals("yüzde on beş indirim", EmaText.spoken("%15 indirim"))
         assertEquals("dolar kırk iki virgül on beş lira.", EmaText.spoken("Dolar 42,15 TL."))
         assertEquals("nüfus bir milyon iki yüz elli bin.", EmaText.spoken("Nüfus 1.250.000."))
