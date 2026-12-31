@@ -27,9 +27,8 @@ import com.deepassist.data.SecureStore
 import com.deepassist.data.ToolCall
 import com.deepassist.data.ToolResult
 import com.deepassist.data.WhatsNew
-import com.deepassist.llm.ChatApiClient
-import com.deepassist.llm.ChatProvider
 import com.deepassist.llm.LlmClient
+import com.deepassist.llm.LlmSetup
 import com.deepassist.llm.StreamEvent
 import com.deepassist.llm.SystemPrompt
 import com.deepassist.llm.ToolParser
@@ -171,19 +170,13 @@ class AssistantForegroundService : Service() {
             if (creditPending.add(account)) DiagLog.event("Session", "credit out: $account")
         }
         // The phone's DNS can take 30 s: resolve the API hosts before they are needed
-        Net.prefetch(*Net.API_HOSTS)
-        createNotificationChannel()
         secureStore = SecureStore(this)
+        Net.prefetch(*Net.API_HOSTS, *LlmSetup.hosts(secureStore))
+        createNotificationChannel()
         notifyStartupStatus()
 
         conversation = ConversationManager()
-        // Muse Ember answers; DeepSeek takes over when Muse fails
-        llm = LlmClient(
-            primary = ChatApiClient(ChatProvider.MUSE) { secureStore.metaApiKey },
-            primaryKey = { secureStore.metaApiKey },
-            fallback = ChatApiClient(ChatProvider.DEEPSEEK) { secureStore.deepseekApiKey },
-            fallbackKey = { secureStore.deepseekApiKey }
-        )
+        llm = LlmSetup.client(secureStore)
         memoryExtractor = MemoryExtractor(this, llm)
         emaTts = EmaTts(applicationContext, java.io.File(cacheDir, "tts_phrases_ema"))
         emaTts.warmUp() // the model takes about 3 s to load; keep it for the life of the service
@@ -305,7 +298,7 @@ class AssistantForegroundService : Service() {
                 bargedInText = null
                 sttOnAndroid = false
                 ttsOnDevice = false
-                Net.prefetch(*Net.API_HOSTS)
+                Net.prefetch(*Net.API_HOSTS, *LlmSetup.hosts(secureStore))
                 emaTts.warmUp() // a no-op once loaded
                 val resumeRecord = resumeChatId?.let { chatHistory.load(it) }
                 val resumeTranscript = resumeRecord?.let { rec ->
@@ -331,6 +324,13 @@ class AssistantForegroundService : Service() {
                 requestAudioFocus()
                 warnIfPowerTriggerBroken()
 
+                if (!secureStore.hasLlmKey()) {
+                    // Nothing can answer: say where the key goes rather than listen in vain
+                    overlayAssistant(NO_KEY)
+                    speak(NO_KEY, cache = true)
+                    return@launch
+                }
+
                 var turn = 0
                 var sessionEnded = false
                 var askedToRepeat = false
@@ -352,8 +352,7 @@ class AssistantForegroundService : Service() {
                     if (text.isNullOrBlank()) {
                         stopWaitingTone()
                         if (turn == 1) {
-                            // Without a language model key there is no answer to give
-                            if (secureStore.hasLlmKey() && !askedToRepeat) {
+                            if (!askedToRepeat) {
                                 // "Tekrar dener misin?" must really listen again: once
                                 askedToRepeat = true
                                 val again = "Seni anlayamadım, tekrar dener misin?"
@@ -362,11 +361,7 @@ class AssistantForegroundService : Service() {
                                 turn-- // still the first request
                                 continue
                             }
-                            val hint = if (!secureStore.hasLlmKey()) {
-                                "Bu sürüm yapay zekâ anahtarı olmadan derlenmiş, cevap veremiyorum."
-                            } else {
-                                "Seni yine duyamadım, birazdan tekrar dene."
-                            }
+                            val hint = "Seni yine duyamadım, birazdan tekrar dene."
                             overlayAssistant(hint)
                             speakAsync(hint, cache = true)
                         } else {
@@ -1285,7 +1280,7 @@ class AssistantForegroundService : Service() {
         earcons.play(Earcons.Sound.ERROR)
         Haptics.error(this)
         // No language model has credit left: say that, not a generic error
-        val noCredit = llmOutOfCredit()
+        val noCredit = LlmSetup.outOfCredit(secureStore)
         if (noCredit) creditPending.clear()
         val detail = if (noCredit) CreditWatch.NO_ANSWER else "Bir sorun oluştu: $message"
         if (PermissionsHelper.hasOverlay(this)) {
@@ -1293,15 +1288,16 @@ class AssistantForegroundService : Service() {
         } else {
             updateNotification(detail.take(240))
         }
-        speakAsync(if (noCredit) CreditWatch.NO_ANSWER else "Üzgünüm, bir sorun oluştu.", cache = true)
-    }
-
-    /** Both language models are out: no credit lately, or no key at all (at least one reported). */
-    private fun llmOutOfCredit(): Boolean {
-        val museOut = CreditWatch.isOut(CreditWatch.Account.META)
-        val deepSeekOut = CreditWatch.isOut(CreditWatch.Account.DEEPSEEK)
-        return (museOut || deepSeekOut) &&
-            (museOut || !secureStore.hasMetaKey()) && (deepSeekOut || !secureStore.hasDeepSeekKey())
+        // A refused key or a missing model is for the user to mend, so it is said out loud
+        val spoken = when {
+            noCredit -> CreditWatch.NO_ANSWER
+            message.startsWith("Anahtar kabul edilmedi") ->
+                "Yapay zekâ anahtarı kabul edilmedi. deepAssist ayarlarından kontrol edilmesi gerekiyor."
+            message.startsWith("Model bulunamadı") ->
+                "Seçilen yapay zekâ modeli bulunamadı. deepAssist ayarlarından başka bir model seçilmesi gerekiyor."
+            else -> "Üzgünüm, bir sorun oluştu."
+        }
+        speakAsync(spoken, cache = true)
     }
 
     /**
@@ -1436,7 +1432,7 @@ class AssistantForegroundService : Service() {
 
     private fun computeStatusText(): String {
         val missing = mutableListOf<String>()
-        if (!secureStore.hasLlmKey()) missing.add("Meta veya DeepSeek anahtarı (derleme)")
+        if (!secureStore.hasLlmKey()) missing.add("yapay zekâ anahtarı")
         if (!PermissionsHelper.hasMicrophone(this)) missing.add("mikrofon izni")
         if (!PermissionsHelper.hasOverlay(this)) missing.add("ekran üstü izni")
         if (!PermissionsHelper.isAccessibilityEnabled(this)) {
@@ -1603,6 +1599,8 @@ class AssistantForegroundService : Service() {
 
     companion object {
         const val CHANNEL_ID = "assistant"
+        private const val NO_KEY = "Yapay zekâ anahtarı girilmemiş, cevap veremiyorum. deepAssist uygulamasında ayarları açıp " +
+            "yapay zekâ bölümünden anahtar girilmesi gerekiyor."
         const val NOTIFICATION_ID = 1001
 
         const val ACTION_VOICE_TRIGGER = "com.deepassist.VOICE_TRIGGER"

@@ -10,9 +10,9 @@ import com.deepassist.data.StreamResponse
 import com.deepassist.data.ToolCall
 import com.deepassist.data.ToolDefinition
 import com.deepassist.data.ToolFunction
-import android.util.Base64
 import android.util.Log
 import com.google.gson.Gson
+import com.google.gson.JsonElement
 import com.google.gson.JsonParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -31,10 +31,12 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import java.io.IOException
+import java.util.Base64
 import java.util.concurrent.TimeUnit
 
 /** Tool call assembled from multiple SSE deltas, keyed by stream index. */
-class AccumulatingToolCall(val index: Int) {
+class AccumulatingToolCall(val index: Int, val wireIndex: Int = index) {
+    var extraContent: JsonElement? = null
     var id: String? = null
     var name: String? = null
     val arguments = StringBuilder()
@@ -42,7 +44,8 @@ class AccumulatingToolCall(val index: Int) {
     fun toToolCall(): ToolCall = ToolCall(
         id = id,
         type = "function",
-        function = ToolFunction(name = name ?: "", arguments = arguments.toString())
+        function = ToolFunction(name = name ?: "", arguments = arguments.toString()),
+        extra_content = extraContent
     )
 }
 
@@ -79,10 +82,26 @@ class ChatProvider(
     val model: String,
     /** The paid account behind it, told to [CreditWatch] when it runs out of credit. */
     val account: CreditWatch.Account,
-    val chatExtras: (List<Message>) -> Map<String, Any> = { emptyMap() },
+    /** Fields for a conversation turn, from its messages and whether tools go with it. */
+    val chatExtras: (List<Message>, Boolean) -> Map<String, Any> = { _, _ -> emptyMap() },
     val imageExtras: Map<String, Any> = emptyMap(),
-    val agentExtras: Map<String, Any> = emptyMap()
+    val agentExtras: Map<String, Any> = emptyMap(),
+    /** Newer models of some services refuse any temperature. */
+    val temperature: Boolean = true,
+    /** Whether it knows response_format json_object. */
+    val jsonMode: Boolean = true,
+    /** The field that limits the answer's length. */
+    val limitField: String = "max_tokens",
+    /** Headers next to the bearer token, from the key. */
+    val headers: (String) -> Map<String, String> = { emptyMap() },
+    /** Makes a conversation that another model took part in acceptable to this one. */
+    val adapt: (List<Message>) -> List<Message> = { it }
 ) {
+    fun authorize(request: Request.Builder, key: String) {
+        request.addHeader("Authorization", "Bearer $key")
+        headers(key).forEach { (name, value) -> request.addHeader(name, value) }
+    }
+
     companion object {
         /** Meta Muse Ember 1.1 on the Meta Model API. */
         val MUSE = ChatProvider(
@@ -93,7 +112,7 @@ class ChatProvider(
             // Measured 2026-12-26: "high" starts answering in 2-7 s, an image takes about 3 s;
             // an "xhigh" agent step takes 1-2 s on an easy screen, up to 15 s on a hard one.
             // Reasoning counts towards max_tokens: too small a limit gives an empty answer
-            chatExtras = { mapOf("reasoning_effort" to "high") },
+            chatExtras = { _, _ -> mapOf("reasoning_effort" to "high") },
             imageExtras = mapOf("reasoning_effort" to "high"),
             agentExtras = mapOf("reasoning_effort" to "xhigh")
         )
@@ -105,7 +124,7 @@ class ChatProvider(
             model = "deepseek-flash",
             // deepseek-flash thinks by default and answers HTTP 400 to a tool-call message
             // without its reasoning, which a turn started on another model never has
-            chatExtras = { messages ->
+            chatExtras = { messages, _ ->
                 val foreignToolCall = messages.any {
                     it.role == "assistant" && !it.tool_calls.isNullOrEmpty() && it.reasoning_content.isNullOrEmpty()
                 }
@@ -127,26 +146,33 @@ data class StreamEvent(
     val reasoning: String? = null
 )
 
-class ChatApiClient(val provider: ChatProvider, private val apiKeyProvider: () -> String) : ChatBackend {
+/** [providerSource] is asked on every request: the user can change the provider at any time. */
+class ChatApiClient(
+    private val providerSource: () -> ChatProvider,
+    private val apiKeyProvider: () -> String
+) : ChatBackend {
 
-    override val name: String get() = provider.name
+    constructor(provider: ChatProvider, apiKeyProvider: () -> String) : this({ provider }, apiKeyProvider)
+
+    override val name: String get() = providerSource().name
 
     private val gson = Gson()
     private val jsonMediaType = "application/json".toMediaType()
-    private val client = OkHttpClient.Builder().forApi(provider.name)
+    private val client = OkHttpClient.Builder().forApi("llm")
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 
     override fun streamChat(messages: List<Message>, tools: List<ToolDefinition>): Flow<StreamEvent> = flow {
+        val provider = providerSource()
         val apiKey = apiKeyProvider()
         if (apiKey.isBlank()) {
             emit(StreamEvent(error = "${provider.name} API anahtarı ayarlanmamış."))
             return@flow
         }
 
-        val request = buildRequest(apiKey, messages, tools, stream = true)
+        val request = buildRequest(provider, apiKey, messages, tools, stream = true)
 
         val requestStart = SystemClock.elapsedRealtime()
         val call = client.newCall(request)
@@ -168,7 +194,7 @@ class ChatApiClient(val provider: ChatProvider, private val apiKeyProvider: () -
                         } catch (e: Exception) {
                             null
                         }
-                        httpFailed(resp.code, detail)
+                        httpFailed(provider, resp.code, detail)
                         emit(StreamEvent(error = "${provider.name} API hatası (HTTP ${resp.code}). ${detail.orEmpty()}"))
                         return@use
                     }
@@ -207,9 +233,15 @@ class ChatApiClient(val provider: ChatProvider, private val apiKeyProvider: () -
 
                         // Disjoint branches (gotcha #6): a delta is either tool-call data or content
                         when {
-                            delta?.tool_calls != null -> {
-                                for (tc in delta.tool_calls) {
-                                    val acc = accumulating.getOrPut(tc.index) { AccumulatingToolCall(tc.index) }
+                            !delta?.tool_calls.isNullOrEmpty() -> {
+                                for (tc in delta?.tool_calls.orEmpty()) {
+                                    // Gemini numbers parallel calls all 0: another id is another call
+                                    val sameIndex = accumulating.values.lastOrNull { it.wireIndex == tc.index }
+                                    val another = tc.function?.name != null && tc.id != null &&
+                                        sameIndex?.id != null && sameIndex.id != tc.id
+                                    val acc = sameIndex?.takeUnless { another }
+                                        ?: AccumulatingToolCall(accumulating.size, tc.index).also { accumulating[it.index] = it }
+                                    tc.extra_content?.let { acc.extraContent = it }
                                     tc.id?.let { acc.id = it }
                                     tc.function?.name?.let { acc.name = (acc.name ?: "") + it }
                                     tc.function?.arguments?.let { acc.arguments.append(it) }
@@ -229,7 +261,8 @@ class ChatApiClient(val provider: ChatProvider, private val apiKeyProvider: () -
 
                         // finish_reason handled separately so it is never clobbered
                         when (choice.finish_reason) {
-                            "tool_calls" -> {
+                            // Some services end a turn of tool calls with "stop"
+                            "tool_calls", "stop" -> if (accumulating.isNotEmpty()) {
                                 emit(
                                     StreamEvent(
                                         toolCalls = accumulating.values.toList(),
@@ -238,8 +271,7 @@ class ChatApiClient(val provider: ChatProvider, private val apiKeyProvider: () -
                                     )
                                 )
                                 return@use
-                            }
-                            "stop" -> {
+                            } else {
                                 emit(StreamEvent(finishReason = "stop", isComplete = true))
                                 return@use
                             }
@@ -271,13 +303,14 @@ class ChatApiClient(val provider: ChatProvider, private val apiKeyProvider: () -
         withContext(Dispatchers.IO) {
             val apiKey = apiKeyProvider()
             if (apiKey.isBlank()) return@withContext null
+            val provider = providerSource()
             try {
-                val request = buildRequest(apiKey, messages, tools, stream = false)
+                val request = buildRequest(provider, apiKey, messages, tools, stream = false)
                 client.newCall(request).executeCancellable { resp ->
                     if (!resp.isSuccessful) {
                         val detail = runCatching { resp.body?.string()?.take(300) }.getOrNull()
                         Log.w(TAG, "${provider.name} complete HTTP ${resp.code}: $detail")
-                        httpFailed(resp.code, detail)
+                        httpFailed(provider, resp.code, detail)
                         return@executeCancellable null
                     }
                     val body = resp.body?.string() ?: return@executeCancellable null
@@ -304,7 +337,7 @@ class ChatApiClient(val provider: ChatProvider, private val apiKeyProvider: () -
         system = system,
         userContent = listOf(textPart(question), imagePart(jpeg)),
         maxTokens = maxTokens,
-        extras = provider.imageExtras,
+        extras = { it.imageExtras },
         json = false
     )
 
@@ -321,7 +354,7 @@ class ChatApiClient(val provider: ChatProvider, private val apiKeyProvider: () -
         system = system,
         userContent = listOfNotNull(textPart(user), jpeg?.let { imagePart(it) }),
         maxTokens = maxTokens,
-        extras = provider.agentExtras,
+        extras = { it.agentExtras },
         json = true
     )
 
@@ -329,9 +362,10 @@ class ChatApiClient(val provider: ChatProvider, private val apiKeyProvider: () -
         system: String,
         userContent: List<Map<String, Any>>,
         maxTokens: Int,
-        extras: Map<String, Any>,
+        extras: (ChatProvider) -> Map<String, Any>,
         json: Boolean
     ): Result<String> = withContext(Dispatchers.IO) {
+        val provider = providerSource()
         val apiKey = apiKeyProvider()
         if (apiKey.isBlank()) return@withContext Result.failure(IOException("${provider.name} key missing"))
         val payload = mutableMapOf<String, Any>(
@@ -341,14 +375,14 @@ class ChatApiClient(val provider: ChatProvider, private val apiKeyProvider: () -
                 mapOf("role" to "user", "content" to userContent)
             ),
             "stream" to false,
-            "temperature" to 0.3,
-            "max_tokens" to maxTokens
+            provider.limitField to maxTokens
         )
-        payload.putAll(extras)
-        if (json) payload["response_format"] = mapOf("type" to "json_object")
+        if (provider.temperature) payload["temperature"] = 0.3
+        payload.putAll(extras(provider))
+        if (json && provider.jsonMode) payload["response_format"] = mapOf("type" to "json_object")
         val request = Request.Builder()
             .url(provider.endpoint)
-            .addHeader("Authorization", "Bearer $apiKey")
+            .apply { provider.authorize(this, apiKey) }
             .post(gson.toJson(payload).toRequestBody(jsonMediaType))
             .build()
         try {
@@ -356,7 +390,7 @@ class ChatApiClient(val provider: ChatProvider, private val apiKeyProvider: () -
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
                     Log.w(TAG, "${provider.name} rawCompletion HTTP ${resp.code}: ${body.take(300)}")
-                    httpFailed(resp.code, body.take(300))
+                    httpFailed(provider, resp.code, body.take(300))
                     return@executeCancellable Result.failure(ChatHttpException(provider.name, resp.code))
                 }
                 val choice = JsonParser.parseString(body).asJsonObject
@@ -398,7 +432,7 @@ class ChatApiClient(val provider: ChatProvider, private val apiKeyProvider: () -
     }
 
     /** Logs an HTTP error and tells [CreditWatch] when it means the account ran out of credit. */
-    private fun httpFailed(code: Int, body: String?) {
+    private fun httpFailed(provider: ChatProvider, code: Int, body: String?) {
         val credit = CreditWatch.looksLikeCredit(code, body)
         DiagLog.event("Net", "${provider.name} HTTP $code${if (credit) " (credit)" else ""}")
         if (credit) CreditWatch.report(provider.account)
@@ -409,12 +443,13 @@ class ChatApiClient(val provider: ChatProvider, private val apiKeyProvider: () -
     private fun imagePart(jpeg: ByteArray): Map<String, Any> = mapOf(
         "type" to "image_url",
         "image_url" to mapOf(
-            "url" to "data:image/jpeg;base64," + Base64.encodeToString(jpeg, Base64.NO_WRAP),
+            "url" to "data:image/jpeg;base64," + Base64.getEncoder().encodeToString(jpeg),
             "detail" to "high"
         )
     )
 
     private fun buildRequest(
+        provider: ChatProvider,
         apiKey: String,
         messages: List<Message>,
         tools: List<ToolDefinition>,
@@ -422,17 +457,17 @@ class ChatApiClient(val provider: ChatProvider, private val apiKeyProvider: () -
     ): Request {
         val payload = mutableMapOf<String, Any>(
             "model" to provider.model,
-            "messages" to messages,
-            "stream" to stream,
-            "temperature" to 0.7
+            "messages" to provider.adapt(messages),
+            "stream" to stream
         )
+        if (provider.temperature) payload["temperature"] = 0.7
         if (tools.isNotEmpty()) {
             payload["tools"] = tools
         }
-        payload.putAll(provider.chatExtras(messages))
+        payload.putAll(provider.chatExtras(messages, tools.isNotEmpty()))
         return Request.Builder()
             .url(provider.endpoint)
-            .addHeader("Authorization", "Bearer $apiKey")
+            .apply { provider.authorize(this, apiKey) }
             .addHeader("Content-Type", "application/json")
             .post(gson.toJson(payload).toRequestBody(jsonMediaType))
             .build()

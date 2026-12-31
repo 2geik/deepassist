@@ -12,8 +12,8 @@ package com.deepassist.util
  */
 object CreditWatch {
 
-    /** A paid account: Meta for Muse Ember. */
-    enum class Account { META, DEEPSEEK }
+    /** A paid account. [USER] and [USER_BACKUP] are what the user set up; the others are a debug build's own. */
+    enum class Account { USER, USER_BACKUP, META, DEEPSEEK }
 
     @Volatile var listener: ((Account) -> Unit)? = null
 
@@ -22,6 +22,11 @@ object CreditWatch {
     fun report(account: Account, now: Long = System.currentTimeMillis()) {
         lastReport[account] = now
         listener?.invoke(account)
+    }
+
+    /** The user changed the provider or its key: what the old one said no longer counts. */
+    fun forget(account: Account) {
+        lastReport.remove(account)
     }
 
     /** True when [account] reported running out of credit within [withinMs]. */
@@ -50,6 +55,8 @@ object CreditWatch {
 
     /** Spoken after the answer when this account ran out but the assistant still works. */
     fun warning(account: Account): String = when (account) {
+        Account.USER -> "Kredi yetersiz. Ana yapay zekâ hesabının bakiyesi bitmiş ya da kullanım sınırı dolmuş."
+        Account.USER_BACKUP -> "Kredi yetersiz. Yedek yapay zekâ hesabının bakiyesi bitmiş ya da kullanım sınırı dolmuş."
         Account.META -> "Kredi yetersiz. Meta hesabının bakiyesi bitmiş, yedek sistemlerle devam ediyorum. " +
             "Bakiye yüklenmesi gerekiyor."
         Account.DEEPSEEK -> "Kredi yetersiz. DeepSeek hesabının bakiyesi bitmiş, yedek yapay zekâ çalışmıyor. " +
@@ -57,6 +64,6 @@ object CreditWatch {
     }
 
     /** Spoken instead of "bir sorun oluştu" when no language model has credit left. */
-    const val NO_ANSWER = "Kredi yetersiz. Yapay zekâ hesaplarının bakiyesi bitmiş, şu an cevap veremiyorum. " +
-        "Bakiye yüklenmesi gerekiyor."
+    const val NO_ANSWER = "Kredi yetersiz. Yapay zekâ hesabının bakiyesi bitmiş ya da kullanım sınırı dolmuş, " +
+        "şu an cevap veremiyorum."
 }

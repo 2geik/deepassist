@@ -27,31 +27,40 @@ This is a prototype. Some actions depend on installed apps, Android version, gra
 You need Android Studio with Android SDK 36 and JDK 17. The Gradle wrapper is included; the app supports Android 8.0 (API 26) and newer.
 
 1. Clone the repository and open its root folder in Android Studio.
-2. Copy `.env.example` to `.env` in the repository root. Fill in `META_API_KEY` (Muse Ember, the language model) and `DEEPSEEK_API_KEY` (its fallback); `TAVILY_API_KEY` is optional. Speech needs no key. The models are in Git LFS: run `git lfs pull` if the files in `app/src/main/assets` are tiny. Use your own keys and plain `KEY=value` lines without quotes. The Android SDK path belongs in `local.properties` or your usual Android environment configuration, not in `.env`.
+2. The speech models are in Git LFS: run `git lfs pull` if the files in `app/src/main/assets` are tiny. The Android SDK path belongs in `local.properties` or your usual Android environment configuration.
 3. Sync Gradle, select the `app` configuration, and run it on a device. From a terminal, `./gradlew assembleDebug` builds the APK.
-4. Grant only the permissions needed for the features you plan to use. The app's **Ayarlar** screen links to Android's permission and default assistant settings. It does not accept API keys; changing a key requires editing `.env`, rebuilding, and reinstalling the APK.
+4. Grant only the permissions needed for the features you plan to use. The app's **Ayarlar** screen links to Android's permission and default assistant settings.
+5. Open **Ayarlar > Yapay zekâ > Ana model**, pick a provider, paste your API key and press **Dene ve kaydet**.
 
-A build with empty keys can compile, but assistant replies require the Meta or the DeepSeek key. Keep `.env` on your own machine. Do not attach your personal build artifact to a public release.
+### Choosing the language model
+
+One API key runs the whole app; speech needs none. The settings offer OpenRouter, Google Gemini, OpenAI, Anthropic, Meta, DeepSeek, and any other service with an OpenAI compatible `https` address. The model must be able to call tools, and to see images for the camera and for screens without readable text. **Dene ve kaydet** checks both with a real request before saving, because not every model qualifies: several newer OpenAI models take tools only through the Responses API, which this app does not use (`gpt-6-luna` works through chat completions with reasoning off).
+
+The app was developed and tested with Meta's `muse-ember-1.1`, also available on OpenRouter, and with DeepSeek. Other providers' request formats follow their documentation.
+
+A second model can be set up as a backup, from any provider or as another model of the same one. It steps in when the main model fails, is silent for too long or runs out of credit. Without a backup nothing is ever sent to a second service.
+
+For development, a debug build can take keys from `.env` instead (copy `.env.example`): `META_API_KEY`, `DEEPSEEK_API_KEY` as its fallback, and the optional `TAVILY_API_KEY`. A key entered in the app takes precedence. Release builds never contain keys from `.env`.
 
 ## How it is organized
 
 | Location | Purpose |
 | --- | --- |
 | `app/src/main/kotlin/com/deepassist/service/` | Foreground assistant, triggers, accessibility, and notification services |
-| `app/src/main/kotlin/com/deepassist/llm/` | DeepSeek client, prompts, and tool call parsing |
+| `app/src/main/kotlin/com/deepassist/llm/` | Language model providers, prompts, and tool call parsing |
 | `app/src/main/kotlin/com/deepassist/speech/` | Speech recognition and speech output |
 | `app/src/main/kotlin/com/deepassist/tools/` | Device and web actions available to the assistant |
 | `app/src/main/kotlin/com/deepassist/data/` | Local history, memory, and app preferences |
 | `app/src/main/AndroidManifest.xml` | Android components and requested permissions |
-| `app/build.gradle.kts` | Android build and `.env` to `BuildConfig` mapping |
+| `app/build.gradle.kts` | Android build; `.env` to `BuildConfig` for debug builds |
 
 ## Keys, endpoints, and data
 
-`.env` and `local.properties` are ignored by Git. The build reads `.env` and embeds its values in `BuildConfig`; the app sends them directly to the relevant APIs. **An APK is not a secret store:** anyone with the APK can extract embedded keys. Use restricted, revocable keys with spending limits, and rotate them if you distribute a build or suspect exposure. A backend that keeps keys server side is needed if you want to distribute an APK without exposing those keys.
+`.env` and `local.properties` are ignored by Git. A key entered in the settings is stored on the phone, encrypted with the Android Keystore where the device supports it, and is sent only to the provider you chose. Use a revocable key with a spending limit. **Do not share debug APKs:** they embed the values from your `.env`, and anyone with the APK can extract them.
 
 API endpoint URLs in the source identify public services; the URLs themselves are not credentials. Do not put tokens in URLs, source files, screenshots, issue reports, or logs. If a key was committed previously, deleting it in a later commit does not remove it from Git history: revoke it first.
 
-The app sends voice/text and relevant tool requests to the selected external providers. Camera photos and screenshots exist only in memory for the single request that sends them to DeepSeek; they are never written to storage or logs, and the last photo is kept in memory for at most two minutes for follow-up questions. Chat history, saved memories, and captured notifications/messages are stored in app private files on the phone; they are not encrypted by this project. Android backup is disabled. Granting notification, contacts, SMS, location, and accessibility access exposes sensitive device data to the app and potentially to a tool request. See the manifest and individual tool implementations for exact behavior.
+The app sends voice/text and relevant tool requests to the selected external providers. Camera photos and screenshots exist only in memory for the single request that sends them to the chosen language model provider; they are never written to storage or logs, and the last photo is kept in memory for at most two minutes for follow-up questions. Chat history, saved memories, and captured notifications/messages are stored in app private files on the phone; they are not encrypted by this project. Android backup is disabled. Granting notification, contacts, SMS, location, and accessibility access exposes sensitive device data to the app and potentially to a tool request. See the manifest and individual tool implementations for exact behavior.
 
 ## Contributing
 

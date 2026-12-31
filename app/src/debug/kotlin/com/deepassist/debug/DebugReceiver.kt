@@ -10,9 +10,7 @@ import com.deepassist.agent.ScreenReader
 import com.deepassist.data.MemoryExtractor
 import com.deepassist.data.MemoryStore
 import com.deepassist.data.SecureStore
-import com.deepassist.llm.ChatApiClient
-import com.deepassist.llm.ChatProvider
-import com.deepassist.llm.LlmClient
+import com.deepassist.llm.LlmSetup
 import com.deepassist.service.AccessibilitySvc
 import com.deepassist.service.AssistantForegroundService
 import com.deepassist.service.OverlayService
@@ -100,10 +98,7 @@ class DebugReceiver : BroadcastReceiver() {
             ACTION_DEBUG_UI -> showSample(context.applicationContext, intent.getStringExtra("state").orEmpty())
             ACTION_MERGE_MEMORY -> {
                 val store = SecureStore(context)
-                val llm = LlmClient(
-                    primary = ChatApiClient(ChatProvider.MUSE) { store.metaApiKey }, primaryKey = { store.metaApiKey },
-                    fallback = ChatApiClient(ChatProvider.DEEPSEEK) { store.deepseekApiKey }, fallbackKey = { store.deepseekApiKey }
-                )
+                val llm = LlmSetup.client(store)
                 MainScope().launch {
                     val merged = runCatching { MemoryExtractor(context, llm).mergeInterests() }.getOrDefault(false)
                     DiagLog.event("Debug", "memory merge done=$merged")

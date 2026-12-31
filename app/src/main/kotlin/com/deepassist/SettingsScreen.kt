@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -36,6 +37,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import com.deepassist.data.SecureStore
+import com.deepassist.llm.LlmSlot
 import com.deepassist.service.AccessibilitySvc
 import com.deepassist.service.MessageListenerService
 import com.deepassist.ui.AppIcons
@@ -55,6 +57,7 @@ private class Permission(val title: String, val why: String, val granted: Boolea
 fun SettingsScreen(
     secureStore: SecureStore,
     refreshTick: Int,
+    onOpenAi: (LlmSlot) -> Unit,
     onRequestRuntimePermissions: () -> Unit,
     onRequestCallLogPermission: () -> Unit
 ) {
@@ -65,7 +68,12 @@ fun SettingsScreen(
         permissionsOf(context, onRequestRuntimePermissions, onRequestCallLogPermission)
     }
     val scroll = rememberScrollState()
-    val missing = permissions.filter { it.granted == false }
+    val main = remember(refreshTick) { secureStore.userPreset(LlmSlot.MAIN) }
+    val backup = remember(refreshTick) { secureStore.userPreset(LlmSlot.BACKUP) }
+    val missing = permissions.filter { it.granted == false }.let { rest ->
+        if (secureStore.hasLlmKey()) rest
+        else listOf(Permission("Yapay zekâ anahtarı", "Cevap verebilmesi için bir sağlayıcının API anahtarı gerekli", false) { onOpenAi(LlmSlot.MAIN) }) + rest
+    }
     val unknown = permissions.filter { it.granted == null }
     val granted = permissions.filter { it.granted == true }
 
@@ -88,6 +96,28 @@ fun SettingsScreen(
                 )
                 missing.forEach { MissingRow(it) }
             }
+        }
+
+        GroupTitle("Yapay zekâ")
+        GroupSheet {
+            LinkRow(
+                title = "Ana model",
+                detail = when {
+                    main != null -> "${main.label}, ${secureStore.savedModel(LlmSlot.MAIN, main)}"
+                    secureStore.hasMetaKey() -> "Geliştirici anahtarı kullanılıyor"
+                    else -> "Sağlayıcı ve API anahtarı gir"
+                },
+                onClick = { onOpenAi(LlmSlot.MAIN) }
+            )
+            LinkRow(
+                title = "Yedek model",
+                detail = when {
+                    backup != null -> "${backup.label}, ${secureStore.savedModel(LlmSlot.BACKUP, backup)}"
+                    main == null && secureStore.hasDeepSeekKey() -> "Geliştirici anahtarı kullanılıyor"
+                    else -> "İsteğe bağlı; ana model cevap vermezse devreye girer"
+                },
+                onClick = { onOpenAi(LlmSlot.BACKUP) }
+            )
         }
 
         GroupTitle("Tercihler")
@@ -133,6 +163,24 @@ fun SettingsScreen(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = ScreenPadding, vertical = 20.dp)
         )
+    }
+}
+
+@Composable
+private fun LinkRow(title: String, detail: String, onClick: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 18.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, style = MaterialTheme.typography.titleMedium)
+            Text(detail, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Spacer(Modifier.width(14.dp))
+        Icon(AppIcons.Forward, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 

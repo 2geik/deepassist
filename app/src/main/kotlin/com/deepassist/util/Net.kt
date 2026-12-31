@@ -273,9 +273,8 @@ object Net {
     /** Answers older than this are not used without a fresh lookup. */
     private const val MAX_AGE_MS = 24 * 60 * 60 * 1000L
 
-    /** Hosts resolved ahead of time: every request, then the lookup tools. */
+    /** Hosts of the lookup tools, resolved ahead of time. The language model's comes from the settings. */
     val API_HOSTS = arrayOf(
-        "api.deepseek.com", "api.meta.ai", "api.openai.com",
         "mcp.exa.ai", "html.duckduckgo.com", "api.duckduckgo.com", "api.tavily.com",
         "api.open-meteo.com", "geocoding-api.open-meteo.com", "open.er-api.com",
         "www.youtube.com", "music.youtube.com"

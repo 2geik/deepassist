@@ -25,6 +25,7 @@ object AppIcons {
         )
     }
     val Back by lazy { line("Back", "M20 12h-15.5", "M11 5.5l-6.5 6.5l6.5 6.5") }
+    val Forward by lazy { line("Forward", "M9 5.5l6.5 6.5l-6.5 6.5") }
     val Down by lazy { line("Down", "M5.5 9l6.5 6.5l6.5 -6.5") }
     val Close by lazy { line("Close", "M6.5 6.5l11 11", "M17.5 6.5l-11 11") }
     val Check by lazy { line("Check", "M5 12.5l4.7 4.7l9.3 -10") }

@@ -53,6 +53,48 @@ class LlmClientTest {
 
     private fun texts(events: List<StreamEvent>) = events.mapNotNull { it.contentDelta ?: it.error }
 
+    /** The user's own provider: no fallback key. */
+    private fun alone(only: ChatBackend) = LlmClient(
+        primary = only, primaryKey = { "k" }, fallback = FakeBackend("deepseek"), fallbackKey = { "" },
+        clock = { now }, firstEventTimeoutMs = 100, completeTimeoutMs = 100, holdMs = 1_000
+    )
+
+    @Test
+    fun aLoneProviderIsAskedAgainRightAfterAFailure() = runBlocking {
+        var fail = true
+        val only = FakeBackend("user", stream = {
+            flow { emit(if (fail) StreamEvent(error = "user API hatası (HTTP 401). no") else StreamEvent(contentDelta = "ok")) }
+        })
+        val client = alone(only)
+        assertTrue(texts(client.streamChat(emptyList(), emptyList()).toList()).single().startsWith("Anahtar kabul edilmedi"))
+        fail = false
+        assertEquals(listOf("ok"), texts(client.streamChat(emptyList(), emptyList()).toList()))
+        assertEquals(2, only.streamCalls)
+    }
+
+    @Test
+    fun aChangedPrimaryIsTriedAtOnce() = runBlocking {
+        var id = "eski"
+        val main = FakeBackend("main", stream = {
+            flow { emit(if (id == "eski") StreamEvent(error = "main (HTTP 401)") else StreamEvent(contentDelta = "main")) }
+        })
+        val client = LlmClient(
+            primary = main, primaryKey = { "k" }, fallback = FakeBackend("backup"), fallbackKey = { "k" },
+            primaryId = { id }, clock = { now }, firstEventTimeoutMs = 200, completeTimeoutMs = 200, holdMs = 1_000
+        )
+        assertEquals(listOf("backup"), texts(client.streamChat(emptyList(), emptyList()).toList()))
+        assertEquals(listOf("backup"), texts(client.streamChat(emptyList(), emptyList()).toList()))
+        assertEquals(1, main.streamCalls) // held
+        id = "yeni"
+        assertEquals(listOf("main"), texts(client.streamChat(emptyList(), emptyList()).toList()))
+    }
+
+    @Test
+    fun aLoneProviderGetsMoreTime() = runBlocking {
+        val slow = FakeBackend("user", json = { kotlinx.coroutines.delay(180); Result.success("ok") })
+        assertEquals("ok", alone(slow).completeJson("s", "u").getOrThrow())
+    }
+
     @Test
     fun primaryAnswersWhenHealthy() = runBlocking {
         val muse = FakeBackend("muse")
@@ -145,10 +187,10 @@ class LlmClientTest {
         )
         assertEquals(
             mapOf("thinking" to mapOf("type" to "disabled")),
-            ChatProvider.DEEPSEEK.chatExtras(listOf(museToolCall))
+            ChatProvider.DEEPSEEK.chatExtras(listOf(museToolCall), true)
         )
         val ownToolCall = museToolCall.copy(reasoning_content = "hava aracı")
-        assertEquals(emptyMap<String, Any>(), ChatProvider.DEEPSEEK.chatExtras(listOf(ownToolCall)))
+        assertEquals(emptyMap<String, Any>(), ChatProvider.DEEPSEEK.chatExtras(listOf(ownToolCall), true))
     }
 
     @Test

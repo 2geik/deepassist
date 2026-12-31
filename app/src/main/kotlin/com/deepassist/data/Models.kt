@@ -1,6 +1,8 @@
 package com.deepassist.data
 
-// ---- Chat / function-calling models (Muse Ember, DeepSeek: OpenAI-compatible) ----
+import com.google.gson.JsonElement
+
+// ---- Chat / function-calling models (OpenAI-compatible) ----
 
 data class Message(
     val role: String,
@@ -15,7 +17,9 @@ data class Message(
 data class ToolCall(
     val id: String?,
     val type: String? = "function",
-    val function: ToolFunction?
+    val function: ToolFunction?,
+    /** Gemini's thought signature: refuses the tool's result unless this comes back with the call. */
+    val extra_content: JsonElement? = null
 )
 
 data class ToolFunction(
@@ -117,7 +121,8 @@ data class StreamDelta(
 data class StreamToolCallDelta(
     val index: Int,
     val id: String?,
-    val function: StreamFunctionDelta?
+    val function: StreamFunctionDelta?,
+    val extra_content: JsonElement? = null
 )
 
 data class StreamFunctionDelta(

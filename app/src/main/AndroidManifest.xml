@@ -45,7 +45,7 @@
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="https" />
         </intent>
-        <!-- Android speech recognizers, the fallback when Meta's STT is unavailable -->
+        <!-- Android speech recognizers, the fallback when TinyASR can't run -->
         <intent>
             <action android:name="android.speech.RecognitionService" />
         </intent>

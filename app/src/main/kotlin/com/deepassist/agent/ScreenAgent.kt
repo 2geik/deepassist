@@ -423,7 +423,8 @@ class ScreenAgent(
     }
 
     private fun parse(raw: String): JsonObject? = runCatching {
-        JsonParser.parseString(raw.trim().removePrefix("```json").removeSuffix("```")).asJsonObject
+        // Models without a JSON mode may wrap it in a fence or a sentence
+        JsonParser.parseString(raw.substring(raw.indexOf('{'), raw.lastIndexOf('}') + 1)).asJsonObject
     }.getOrNull()?.takeIf { it.has("action") }
 
     private fun JsonObject.str(key: String): String =

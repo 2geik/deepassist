@@ -38,6 +38,7 @@ import androidx.compose.ui.unit.dp
 import com.deepassist.data.ChatHistoryStore
 import com.deepassist.data.ChatSummary
 import com.deepassist.data.SecureStore
+import com.deepassist.llm.LlmSlot
 import com.deepassist.service.AssistantForegroundService
 import com.deepassist.ui.AppIcons
 import com.deepassist.ui.theme.DeepAssistTheme
@@ -52,7 +53,11 @@ class MainActivity : ComponentActivity() {
         data object Home : Screen
         data object Settings : Screen
         data object Memory : Screen
+        data class Ai(val slot: LlmSlot) : Screen
         data class Detail(val chatId: String) : Screen
+
+        /** Opened on top of a tab, without the bar at the bottom. */
+        val isPage: Boolean get() = this is Detail || this is Ai
     }
 
     private lateinit var secureStore: SecureStore
@@ -83,9 +88,9 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         setContent {
             DeepAssistTheme {
-                // System back goes to Home from any other screen
+                // System back goes to Home from any other screen, and to the settings from inside them
                 BackHandler(enabled = currentScreen.value != Screen.Home) {
-                    currentScreen.value = Screen.Home
+                    currentScreen.value = if (currentScreen.value is Screen.Ai) Screen.Settings else Screen.Home
                     refreshTick.intValue++
                 }
                 AppScaffold()
@@ -112,8 +117,8 @@ class MainActivity : ComponentActivity() {
         Scaffold(
             containerColor = MaterialTheme.colorScheme.background,
             bottomBar = {
-                // A chat opened from the list is a full screen of its own
-                if (screen !is Screen.Detail) {
+                // A chat opened from the list is a full screen of its own, and so is a settings page
+                if (!screen.isPage) {
                     NavigationBar(containerColor = MaterialTheme.colorScheme.background, tonalElevation = 0.dp) {
                         NavItem("Sohbetler", AppIcons.Chats, screen == Screen.Home) { goTo(Screen.Home) }
                         NavItem("Hafıza", AppIcons.Memory, screen == Screen.Memory) { goTo(Screen.Memory) }
@@ -129,8 +134,8 @@ class MainActivity : ComponentActivity() {
                     .consumeWindowInsets(padding),
                 transitionSpec = {
                     // Tabs trade places; a chat comes in from the side it goes back to
-                    val opening = targetState is Screen.Detail
-                    val closing = initialState is Screen.Detail
+                    val opening = targetState.isPage
+                    val closing = initialState.isPage
                     if (opening || closing) {
                         val way = if (opening) 1 else -1
                         (fadeIn(tween(220)) + slideInHorizontally(tween(260)) { way * it / 8 }) togetherWith
@@ -152,6 +157,7 @@ class MainActivity : ComponentActivity() {
                     is Screen.Settings -> SettingsScreen(
                         secureStore = secureStore,
                         refreshTick = tick,
+                        onOpenAi = { goTo(Screen.Ai(it)) },
                         onRequestRuntimePermissions = {
                             permissionLauncher.launch(PermissionsHelper.runtimePermissions)
                         },
@@ -160,6 +166,7 @@ class MainActivity : ComponentActivity() {
                         }
                     )
                     is Screen.Memory -> MemoryScreen()
+                    is Screen.Ai -> AiSettingsScreen(secureStore, target.slot, onBack = { goTo(Screen.Settings) })
                     is Screen.Detail -> ChatDetailScreen(
                         chatId = target.chatId,
                         onBack = { goTo(Screen.Home) },

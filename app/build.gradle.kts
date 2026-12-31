@@ -5,7 +5,7 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-// .env stays outside Git. Its values are embedded in the APK at build time.
+// .env stays outside Git. Its values are embedded in debug APKs only.
 val envProperties = Properties().apply {
     val file = rootProject.file(".env")
     if (file.exists()) file.inputStream().use { load(it) }
@@ -32,22 +32,16 @@ android {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
 
-        buildConfigField(
-            "String", "DEEPSEEK_API_KEY",
-            envBuildConfigString("DEEPSEEK_API_KEY")
-        )
-        buildConfigField(
-            "String", "TAVILY_API_KEY",
-            envBuildConfigString("TAVILY_API_KEY")
-        )
-        buildConfigField(
-            "String", "META_API_KEY",
-            envBuildConfigString("META_API_KEY")
-        )
     }
 
     buildTypes {
+        val keys = listOf("DEEPSEEK_API_KEY", "TAVILY_API_KEY", "META_API_KEY")
+        debug {
+            keys.forEach { buildConfigField("String", it, envBuildConfigString(it)) }
+        }
         release {
+            // Anyone can read the keys out of an APK: a release never carries the developer's
+            keys.forEach { buildConfigField("String", it, "\"\"") }
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
