@@ -13,14 +13,14 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 
 /**
- * "Sıcak" — cream paper, terracotta accent, serif for what the assistant says.
- * A warm dark variant follows the system setting (night radio-drama hours).
+ * "Sıcak" — cream paper and a terracotta accent. A warm dark variant follows the
+ * system setting (night radio-drama hours).
  */
 object WarmPalette {
     val Cream = Color(0xFFFBF7F0)
@@ -98,40 +98,47 @@ private val DarkColors = darkColorScheme(
     onErrorContainer = Color(0xFFF9DEDA)
 )
 
-/** Colors Material doesn't name: the "all good" state and its tint. */
+/** Colors Material doesn't name. */
 @Immutable
-data class ExtraColors(val success: Color, val successContainer: Color)
+data class ExtraColors(
+    /** The "all good" state and its tint. */
+    val success: Color,
+    val successContainer: Color,
+    /** The assistant itself: the app icon's terracotta and cream, the same by day and night. */
+    val voice: Color = WarmPalette.Terracotta,
+    val voiceGlow: Color = WarmPalette.Ember,
+    val onVoice: Color = Color(0xFFFFF7EF)
+)
 
 val LocalExtraColors = staticCompositionLocalOf {
     ExtraColors(success = WarmPalette.Moss, successContainer = Color(0xFFE1EEDD))
 }
 
-/** Serif voice of the assistant: answers and large headings. */
-val AssistantFont: FontFamily = FontFamily.Serif
-
+// The phone's own typeface, told apart by weight and size. Large sizes are kept modest:
+// the people who use this app run it with the system text size turned up.
 private val AppTypography = Typography(
-    displaySmall = TextStyle(fontFamily = AssistantFont, fontWeight = FontWeight.Medium, fontSize = 34.sp, lineHeight = 40.sp),
-    headlineMedium = TextStyle(fontFamily = AssistantFont, fontWeight = FontWeight.Medium, fontSize = 28.sp, lineHeight = 34.sp),
-    headlineSmall = TextStyle(fontFamily = AssistantFont, fontWeight = FontWeight.Medium, fontSize = 23.sp, lineHeight = 30.sp),
-    titleLarge = TextStyle(fontWeight = FontWeight.SemiBold, fontSize = 20.sp, lineHeight = 26.sp),
+    displaySmall = TextStyle(fontWeight = FontWeight.Bold, fontSize = 32.sp, lineHeight = 38.sp, letterSpacing = (-0.02).em),
+    headlineMedium = TextStyle(fontWeight = FontWeight.Bold, fontSize = 28.sp, lineHeight = 34.sp, letterSpacing = (-0.02).em),
+    headlineSmall = TextStyle(fontWeight = FontWeight.Bold, fontSize = 22.sp, lineHeight = 28.sp, letterSpacing = (-0.015).em),
+    titleLarge = TextStyle(fontWeight = FontWeight.Bold, fontSize = 19.sp, lineHeight = 25.sp, letterSpacing = (-0.01).em),
     titleMedium = TextStyle(fontWeight = FontWeight.SemiBold, fontSize = 16.sp, lineHeight = 22.sp),
-    titleSmall = TextStyle(fontWeight = FontWeight.Medium, fontSize = 14.sp, lineHeight = 20.sp),
-    bodyLarge = TextStyle(fontSize = 16.sp, lineHeight = 24.sp),
+    titleSmall = TextStyle(fontWeight = FontWeight.SemiBold, fontSize = 14.sp, lineHeight = 19.sp),
+    bodyLarge = TextStyle(fontSize = 16.sp, lineHeight = 23.sp),
     bodyMedium = TextStyle(fontSize = 14.sp, lineHeight = 20.sp),
-    bodySmall = TextStyle(fontSize = 12.sp, lineHeight = 16.sp),
-    labelLarge = TextStyle(fontWeight = FontWeight.Medium, fontSize = 14.sp, lineHeight = 20.sp),
+    bodySmall = TextStyle(fontSize = 13.sp, lineHeight = 18.sp),
+    labelLarge = TextStyle(fontWeight = FontWeight.SemiBold, fontSize = 15.sp, lineHeight = 20.sp),
     labelMedium = TextStyle(fontWeight = FontWeight.Medium, fontSize = 12.sp, lineHeight = 16.sp)
 )
 
 /** What the assistant said, in the panel and in chat history. */
-val AnswerStyle = TextStyle(fontFamily = AssistantFont, fontSize = 18.sp, lineHeight = 27.sp)
+val AnswerStyle = TextStyle(fontSize = 17.sp, lineHeight = 26.sp)
 
 private val AppShapes = Shapes(
     extraSmall = RoundedCornerShape(8.dp),
     small = RoundedCornerShape(12.dp),
-    medium = RoundedCornerShape(16.dp),
-    large = RoundedCornerShape(22.dp),
-    extraLarge = RoundedCornerShape(28.dp)
+    medium = RoundedCornerShape(18.dp),
+    large = RoundedCornerShape(24.dp),
+    extraLarge = RoundedCornerShape(32.dp)
 )
 
 @Composable

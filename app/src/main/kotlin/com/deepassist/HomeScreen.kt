@@ -3,147 +3,144 @@ package com.deepassist
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
-import com.deepassist.data.ChatHistoryStore
 import com.deepassist.data.ChatSummary
 import com.deepassist.data.WhatsNew
-import androidx.compose.material3.Surface
-import androidx.compose.material3.TextButton
-import androidx.compose.runtime.mutableStateOf
+import com.deepassist.service.AssistantForegroundService
+import com.deepassist.service.VoiceActivity
 import com.deepassist.ui.EmptyState
-import com.deepassist.ui.ReadinessCard
+import com.deepassist.ui.GroupSheet
+import com.deepassist.ui.GroupTitle
+import com.deepassist.ui.ReadinessNote
 import com.deepassist.ui.ScreenHeader
+import com.deepassist.ui.ScreenPadding
+import com.deepassist.ui.TalkButton
+import com.deepassist.ui.fadingEdges
 import com.deepassist.util.Readiness
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
+/** The talk button, then past conversations by day. [chats] is null until they are read. */
 @Composable
 fun HomeScreen(
+    chats: List<ChatSummary>?,
+    listState: LazyListState,
     refreshTick: Int,
     onOpenChat: (String) -> Unit,
     onOpenSettings: () -> Unit
 ) {
     val context = LocalContext.current
-    val chats = remember(refreshTick) {
-        runCatching { ChatHistoryStore.get(context).list() }.getOrDefault(emptyList())
-    }
     val problems = remember(refreshTick) { Readiness.problems(context) }
-    val showWhatsNew = remember { mutableStateOf(WhatsNew.shouldShowCard(context)) }
-    val groups = remember(chats) { chats.sortedByDescending { it.updatedAt }.groupBy { dayLabel(it.updatedAt) } }
+    var showWhatsNew by remember { mutableStateOf(WhatsNew.shouldShowCard(context)) }
+    val groups = remember(chats) { chats.orEmpty().sortedByDescending { it.updatedAt }.groupBy { dayLabel(it.updatedAt) } }
+    val phase by VoiceActivity.phase.collectAsState()
+    val level by VoiceActivity.level.collectAsState()
 
-    LazyColumn(Modifier.fillMaxSize()) {
-        item { ScreenHeader(title = "deepAssist", subtitle = "Sesli yardımcın") }
-        item { ReadinessCard(problems = problems, onFix = onOpenSettings) }
-        if (showWhatsNew.value) {
-            item {
-                WhatsNewCard(onDismiss = {
+    LazyColumn(Modifier.fillMaxSize().fadingEdges(listState, bottom = 28.dp), state = listState, contentPadding = PaddingValues(bottom = 24.dp)) {
+        item(key = "header") { ScreenHeader(title = "deepAssist") }
+        item(key = "talk") {
+            TalkButton(phase = phase, level = level, onClick = {
+                AssistantForegroundService.trigger(context, AssistantForegroundService.ACTION_TAP_TRIGGER)
+            })
+        }
+        item(key = "ready") { ReadinessNote(problems = problems, onFix = onOpenSettings) }
+        if (showWhatsNew) {
+            item(key = "news") {
+                WhatsNewSheet(onDismiss = {
                     WhatsNew.dismissCard(context)
-                    showWhatsNew.value = false
+                    showWhatsNew = false
                 })
             }
         }
 
-        if (chats.isEmpty()) {
-            item {
+        if (chats != null && chats.isEmpty()) {
+            item(key = "empty") {
                 EmptyState(
-                    title = "İlk sohbetini başlat",
-                    body = "Asistanla konuştukça sohbetler burada görünür. Bir sohbete dokunup kaldığın yerden devam edebilirsin."
+                    title = "Henüz sohbet yok",
+                    body = "Konuştukların burada gün gün listelenir. Birine dokunup kaldığın yerden devam edebilirsin."
                 )
             }
-        } else {
-            groups.forEach { (day, dayChats) ->
-                item(key = "h-$day") {
-                    Text(
-                        day,
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier
-                            .padding(start = 24.dp, top = 20.dp, bottom = 4.dp)
-                            .semantics { heading() }
-                    )
-                }
-                items(dayChats, key = { it.id }) { chat ->
-                    ChatRow(chat = chat, onClick = { onOpenChat(chat.id) })
-                    HorizontalDivider(
-                        Modifier.padding(start = 24.dp, end = 16.dp),
-                        color = MaterialTheme.colorScheme.outlineVariant
-                    )
-                }
-            }
         }
-        item { Spacer(Modifier.height(24.dp)) }
+        groups.forEach { (day, dayChats) ->
+            item(key = "h-$day") { GroupTitle(day) }
+            items(dayChats, key = { it.id }) { chat -> ChatRow(chat = chat, onClick = { onOpenChat(chat.id) }) }
+        }
     }
 }
 
 @Composable
-private fun WhatsNewCard(onDismiss: () -> Unit) {
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 6.dp),
-        shape = MaterialTheme.shapes.large,
-        color = MaterialTheme.colorScheme.surfaceContainerHigh
-    ) {
-        Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text("2.0'da yenilikler", style = MaterialTheme.typography.headlineSmall)
-            WhatsNew.items.forEach { Text("•  $it", style = MaterialTheme.typography.bodyMedium) }
+private fun WhatsNewSheet(onDismiss: () -> Unit) {
+    GroupSheet {
+        Column(
+            Modifier.padding(start = 18.dp, end = 10.dp, top = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text("Yenilikler", style = MaterialTheme.typography.titleLarge)
+            WhatsNew.items.forEach { Text(it, style = MaterialTheme.typography.bodyLarge) }
             TextButton(onClick = onDismiss, modifier = Modifier.align(Alignment.End)) { Text("Tamam") }
         }
     }
 }
 
+/** What was asked, then when and what the assistant answered. */
 @Composable
 private fun ChatRow(chat: ChatSummary, onClick: () -> Unit) {
-    Row(
+    val time = remember(chat.updatedAt) { SimpleDateFormat("HH:mm", TURKISH).format(Date(chat.updatedAt)) }
+    // Ink, not terracotta: the phone's high contrast text puts a black outline around mid tones
+    val timeColor = MaterialTheme.colorScheme.onSurface
+    Column(
         Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
-            .padding(horizontal = 24.dp, vertical = 14.dp),
-        verticalAlignment = Alignment.CenterVertically
+            .padding(horizontal = ScreenPadding, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp)
     ) {
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(
-                chat.title.ifBlank { "Sohbet" },
-                style = MaterialTheme.typography.bodyLarge,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                "${chat.messageCount} mesaj",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-        Spacer(Modifier.width(12.dp))
         Text(
-            SimpleDateFormat("HH:mm", Locale("tr", "TR")).format(Date(chat.updatedAt)),
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
+            chat.title.ifBlank { "Sohbet" },
+            style = MaterialTheme.typography.titleMedium,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+        )
+        Text(
+            buildAnnotatedString {
+                withStyle(SpanStyle(color = timeColor, fontWeight = FontWeight.SemiBold)) { append(time) }
+                if (chat.answer.isNotBlank()) append("   " + chat.answer)
+            },
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
+
+private val TURKISH = Locale("tr", "TR")
 
 private fun dayLabel(timestamp: Long): String {
     val day = Calendar.getInstance().apply { timeInMillis = timestamp }
@@ -154,6 +151,6 @@ private fun dayLabel(timestamp: Long): String {
     return when {
         day.sameDay(today) -> "Bugün"
         day.sameDay(yesterday) -> "Dün"
-        else -> SimpleDateFormat("d MMMM EEEE", Locale("tr", "TR")).format(Date(timestamp))
+        else -> SimpleDateFormat("d MMMM EEEE", TURKISH).format(Date(timestamp))
     }
 }

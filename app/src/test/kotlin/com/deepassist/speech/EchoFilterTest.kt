@@ -96,4 +96,14 @@ class EchoFilterTest {
         filter.add("Canlı güvercin mezat, Cevatpaşa")
         assertFalse(filter.judge("canlı güvercin mezat").isUser)
     }
+
+    @Test
+    fun aGrowingAnswerStaysEchoFromItsFirstWordToItsLast() {
+        val echo = EchoFilter("")
+        val text = (1..120).joinToString(" ") { "kelime$it" } + " Barış Manço Gülpembe"
+        echo.update("Ankara başkent olarak seçildi " + text)
+        assertFalse(echo.judge("Ankara başkent olarak seçildi").isUser)
+        assertFalse(echo.judge("Barış Manço Gülpembe").isUser)
+        assertTrue(echo.judge("dur").isUser)
+    }
 }

@@ -124,6 +124,19 @@ class LlmClientTest {
     }
 
     @Test
+    fun thinkingTooLongOnceDoesNotRetireThePrimary() = runBlocking {
+        var tooLong = true
+        val muse = FakeBackend("muse", json = {
+            if (tooLong) Result.failure(AnswerCutOffException("muse")) else Result.success("muse")
+        })
+        val deepseek = FakeBackend("deepseek")
+        val llm = client(muse, deepseek)
+        assertEquals("deepseek", llm.completeJson("s", "u").getOrNull())
+        tooLong = false
+        assertEquals("muse", llm.completeJson("s", "u").getOrNull())
+    }
+
+    @Test
     fun deepSeekTurnsThinkingOffForAnotherModelsToolCall() {
         val museToolCall = Message(
             role = "assistant",
@@ -136,5 +149,16 @@ class LlmClientTest {
         )
         val ownToolCall = museToolCall.copy(reasoning_content = "hava aracı")
         assertEquals(emptyMap<String, Any>(), ChatProvider.DEEPSEEK.chatExtras(listOf(ownToolCall)))
+    }
+
+    @Test
+    fun aFollowUpMayThinkLongerThanAFirstAnswer() = runBlocking {
+        fun slow() = FakeBackend("muse", stream = { flow { kotlinx.coroutines.delay(150); emit(StreamEvent(contentDelta = "muse")) } })
+        fun client(muse: ChatBackend) = LlmClient(
+            muse, { "k" }, FakeBackend("deepseek"), { "k" }, clock = { now },
+            firstEventTimeoutMs = 50, completeTimeoutMs = 2_000, holdMs = 1_000
+        )
+        assertEquals(listOf("deepseek"), texts(client(slow()).streamChat(emptyList(), emptyList()).toList()))
+        assertEquals(listOf("muse"), texts(client(slow()).streamFollowUp(emptyList(), emptyList()).toList()))
     }
 }

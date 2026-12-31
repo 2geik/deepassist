@@ -36,8 +36,9 @@ object EmaText {
     /** One pass of the model: letters, the word of each letter, that word's first letter, then silence. */
     class Piece(val text: String, val ids: LongArray, val cw: LongArray, val wstart: LongArray, val pause: Float)
 
-    fun pieces(written: String): List<Piece> =
-        chunk(spoken(written)).map { (text, pause) -> piece(text, pause) }
+    /** [opening]: the voice starts with this text, so its first piece is kept short. */
+    fun pieces(written: String, opening: Boolean = true): List<Piece> =
+        chunk(spoken(written), opening = opening).map { (text, pause) -> piece(text, pause) }
 
     // ---------------------------------------------------------------- reading aloud
 
@@ -159,11 +160,11 @@ object EmaText {
     private val LETTER = Regex("[a-zçğıöşü]")
 
     /** Spoken text to [(piece, seconds of silence after it)], each piece ending on a sentence end. */
-    fun chunk(spoken: String, speed: Double = 1.0): List<Pair<String, Float>> {
+    fun chunk(spoken: String, speed: Double = 1.0, opening: Boolean = true): List<Pair<String, Float>> {
         val out = ArrayList<Pair<String, Float>>()
         var rest = spoken.trim()
         while (rest.isNotEmpty()) {
-            val max = if (out.isEmpty()) FIRST_MAX_LETTERS else MAX_LETTERS
+            val max = if (opening && out.isEmpty()) FIRST_MAX_LETTERS else MAX_LETTERS
             val limit = minOf(max, (LETTERS_PER_SECOND * 10 * speed).toInt())
             var cut = rest.length
             var pause = 0f

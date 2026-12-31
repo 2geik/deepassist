@@ -121,7 +121,8 @@ class SmsSendTool : Tool() {
 
     override val name = "send_sms"
     override val description =
-        "Verilen numaraya SMS gönderir. Numara bilinmiyorsa önce search_contacts ile bulunmalıdır. " +
+        "Verilen numaraya SMS gönderir. SADECE kullanıcı onayladıktan sonra confirmed=true ile çağır. " +
+            "Numara bilinmiyorsa önce search_contacts ile bulunmalıdır. " +
             "Mesaj içeriği kullanıcının söylediği gibi birebir gönderilmelidir."
     override val parameters = mapOf(
         "phone_number" to ToolProperty(
@@ -131,10 +132,17 @@ class SmsSendTool : Tool() {
         "message" to ToolProperty(
             type = "string",
             description = "Gönderilecek mesaj içeriği"
+        ),
+        "confirmed" to ToolProperty(
+            type = "boolean",
+            description = "Kullanıcı onayladıysa true yap. Onaysız çağrıda gönderme yapmaz."
         )
     )
     override val required = listOf("phone_number", "message")
-    override val thinkingPhrase: String? = "Mesajını gönderiyorum..."
+    override val thinkingPhrase: String? = null
+
+    override fun dynamicThinkingPhrase(args: JsonObject): String? =
+        if (isConfirmed(args)) "Mesajını gönderiyorum..." else null
 
     override val waitForSpeech = true
 
@@ -146,6 +154,13 @@ class SmsSendTool : Tool() {
         val message = args.optString("message")
         if (number.isNullOrBlank() || message.isNullOrBlank()) {
             return ToolResult(false, "", error = "Numara veya mesaj içeriği eksik.")
+        }
+        // Like WhatsApp messages and calls: the model forgetting to ask must not send anything
+        if (!isConfirmed(args)) {
+            return ToolResult(
+                false, "",
+                error = "Önce kullanıcıya sorup onay almalısın. Onay aldıktan sonra confirmed=true ile tekrar çağır."
+            )
         }
         return try {
             val smsManager = if (Build.VERSION.SDK_INT >= 31) {
@@ -161,9 +176,12 @@ class SmsSendTool : Tool() {
             } else {
                 smsManager.sendTextMessage(number, null, message, null, null)
             }
-            ToolResult(true, "Mesaj $number numarasına gönderildi.")
+            ToolResult(true, "SMS gönderildi.")
         } catch (e: Exception) {
             ToolResult(false, "", error = "Mesaj gönderilemedi: ${e.message}")
         }
     }
+
+    private fun isConfirmed(args: JsonObject): Boolean =
+        runCatching { args.get("confirmed")?.asBoolean == true }.getOrDefault(false)
 }

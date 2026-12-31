@@ -14,6 +14,8 @@ import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.addCallback
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -22,6 +24,8 @@ import com.deepassist.service.AssistantForegroundService
 import com.deepassist.service.ChatSession
 import com.deepassist.service.OverlayAnchor
 import com.deepassist.service.VoiceActivity
+import com.deepassist.ui.PANEL_EXIT_MS
+import com.deepassist.ui.PanelExit
 import com.deepassist.ui.SessionPanel
 import com.deepassist.ui.theme.DeepAssistTheme
 import com.deepassist.util.DiagLog
@@ -45,6 +49,10 @@ class SessionActivity : ComponentActivity() {
     private val entries = mutableStateOf(ChatSession.snapshot())
     private val expanded = mutableStateOf(false)
 
+    /** The leaving animation under way; the activity finishes when it is over. */
+    private val exit = mutableStateOf(PanelExit.NONE)
+    private val finishAfterExit = Runnable { finish() }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         instance = this
@@ -56,11 +64,6 @@ class SessionActivity : ComponentActivity() {
         // Draw behind the bars; the panel pads itself with the system insets
         WindowCompat.setDecorFitsSystemWindows(window, false)
 
-        // Launched via the keyguard full-screen-intent path: clear that notification
-        runCatching {
-            getSystemService(NotificationManager::class.java)?.cancel(FSI_NOTIFICATION_ID)
-        }
-
         onBackPressedDispatcher.addCallback(this) {
             if (expanded.value) expanded.value = false else endSessionAndFinish()
         }
@@ -69,11 +72,17 @@ class SessionActivity : ComponentActivity() {
             DeepAssistTheme {
                 val phase by VoiceActivity.phase.collectAsState()
                 val level by VoiceActivity.level.collectAsState()
+                // Filling the screen, the panel is its own light background
+                val darkIcons = expanded.value && !isSystemInDarkTheme()
+                LaunchedEffect(darkIcons) {
+                    WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightStatusBars = darkIcons
+                }
                 SessionPanel(
                     entries = entries.value,
                     phase = phase,
                     level = level,
                     expanded = expanded.value,
+                    exit = exit.value,
                     onExpand = { expanded.value = true },
                     onCollapse = { expanded.value = false },
                     // Never ends the session: a palm or finger holding the phone (often while
@@ -128,6 +137,8 @@ class SessionActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         inBackground = false
+        // The panel is up: the notification that stood in for it has done its job
+        clearLaunchNotification(this)
     }
 
     override fun onStop() {
@@ -137,16 +148,46 @@ class SessionActivity : ComponentActivity() {
 
     private fun endSessionAndFinish() {
         AssistantForegroundService.endSession(this)
-        finish()
+        leave(PanelExit.DROP)
     }
+
+    /**
+     * Animates the panel away, then finishes. Timed by a handler, not by the animation:
+     * one that never runs (panel covered, animations off) must not keep the activity.
+     */
+    private fun leave(how: PanelExit) {
+        if (isFinishing) return
+        if (inBackground) {
+            finish()
+            return
+        }
+        if (exit.value != PanelExit.NONE) return
+        exit.value = how
+        hideHandler.postDelayed(finishAfterExit, PANEL_EXIT_MS.toLong())
+    }
+
+    /** Something new to show while the panel was still leaving: it stays, or comes back. */
+    private fun stay() {
+        if (isFinishing) {
+            ensureVisible(this)
+            return
+        }
+        if (exit.value == PanelExit.NONE) return
+        hideHandler.removeCallbacks(finishAfterExit)
+        exit.value = PanelExit.NONE
+        expanded.value = false
+        render()
+    }
+
+    private val safetyClose = Runnable { finish() }
 
     private fun render() {
         entries.value = ChatSession.snapshot()
-        hideHandler.removeCallbacksAndMessages(null)
+        hideHandler.removeCallbacks(safetyClose)
         // The service closes the panel explicitly when the conversation ends
         // (farewell, silence, error, X button, home/back/power). This timer
         // is only a safety net for a session that died without cleanup.
-        hideHandler.postDelayed({ finish() }, SAFETY_TIMEOUT_MS)
+        hideHandler.postDelayed(safetyClose, SAFETY_TIMEOUT_MS)
     }
 
     override fun onDestroy() {
@@ -183,10 +224,10 @@ class SessionActivity : ComponentActivity() {
         /** How long a launch may take before the full-screen-intent fallback kicks in. */
         private const val LAUNCH_CHECK_MS = 1_500L
 
-        /** The panel is on screen (created, not finishing, not covered). */
+        /** The panel is on screen (created, not leaving, not covered). */
         fun isShowing(): Boolean {
             val current = instance ?: return false
-            return !current.isFinishing && !current.inBackground
+            return !current.isFinishing && !current.inBackground && current.exit.value == PanelExit.NONE
         }
 
         /**
@@ -236,8 +277,12 @@ class SessionActivity : ComponentActivity() {
         fun ensureVisible(context: Context) {
             if (relaunchSuppressed) return
             val current = instance
-            // Still on screen — nothing to do. A covered (stopped) panel is brought back.
-            if (current != null && !current.isFinishing && !current.inBackground) return
+            // Still on screen — it only has to stay. A covered (stopped) panel is brought back.
+            if (current != null && !current.isFinishing && !current.inBackground) {
+                // Queued behind a [close] that hasn't run yet, so the later call wins
+                current.hideHandler.post { current.stay() }
+                return
+            }
             val app = context.applicationContext
 
             val keyguard = app.getSystemService(KeyguardManager::class.java)
@@ -281,9 +326,16 @@ class SessionActivity : ComponentActivity() {
             verifyLaunch(app, "anchor")
         }
 
-        fun close() {
-            val current = instance
-            current?.runOnUiThread { runCatching { current.finish() } }
+        fun close(how: PanelExit = PanelExit.DROP) {
+            val current = instance ?: return
+            current.hideHandler.post { runCatching { current.leave(how) } }
+        }
+
+        /** Also when the panel never came up: the notification must not outlive the session. */
+        fun clearLaunchNotification(context: Context) {
+            runCatching {
+                context.getSystemService(NotificationManager::class.java)?.cancel(FSI_NOTIFICATION_ID)
+            }
         }
 
         private fun postFullScreenNotification(context: Context) {
@@ -315,7 +367,7 @@ class SessionActivity : ComponentActivity() {
                     Notification.Builder(context, FSI_CHANNEL_ID)
                         .setSmallIcon(R.drawable.ic_notification)
                         .setContentTitle("deepAssist")
-                        .setContentText("Asistan dinliyor")
+                        .setContentText("Sohbeti görmek için dokun")
                         .setContentIntent(pi)
                         .setFullScreenIntent(pi, true)
                         .setAutoCancel(true)

@@ -45,7 +45,7 @@ class CameraLookTool(private val llm: LlmClient) : Tool() {
         )
     )
     override val required = listOf("question")
-    override val thinkingPhrase = "Bakıyorum..."
+    override val thinkingPhrase = "Hemen bakıyorum..."
     // Guided reading may take up to ~35 s of hand guidance plus the read
     override val timeoutMs = 60_000L
 

@@ -20,7 +20,7 @@ object Readiness {
             AccessibilitySvc.isStalled(context) -> list += "Erişilebilirlik servisi durmuş, kapatıp açın"
         }
         if (!PermissionsHelper.isNotificationListenerEnabled(context)) list += "Bildirim erişimi"
-        if (!PermissionsHelper.isIgnoringBatteryOptimizations(context)) list += "Pil optimizasyonu açık"
+        if (!PermissionsHelper.isIgnoringBatteryOptimizations(context)) list += "Pil kısıtlaması açık"
         if (Build.VERSION.SDK_INT >= 34 && !PermissionsHelper.canUseFullScreenIntent(context)) {
             list += "Tam ekran bildirim izni"
         }
@@ -29,7 +29,7 @@ object Readiness {
     }
 
     /** null when Android doesn't let us read it. */
-    private fun isDefaultAssistant(context: Context): Boolean? = runCatching {
+    fun isDefaultAssistant(context: Context): Boolean? = runCatching {
         Settings.Secure.getString(context.contentResolver, "assistant")
             ?.contains(context.packageName)
     }.getOrNull()

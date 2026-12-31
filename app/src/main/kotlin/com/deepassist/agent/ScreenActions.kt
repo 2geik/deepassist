@@ -6,6 +6,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.graphics.Path
 import android.graphics.Rect
+import android.graphics.RectF
 import android.os.Build
 import android.os.Bundle
 import android.view.accessibility.AccessibilityNodeInfo
@@ -21,7 +22,7 @@ import kotlinx.coroutines.withTimeoutOrNull
  * when something overlaps it); a gesture at the element's centre otherwise.
  * Every function reports what really happened — the agent never assumes.
  */
-class ScreenActions(private val service: AccessibilityService, private val overlay: TouchOverlay) {
+class ScreenActions(private val service: AccessibilityService, private val overlay: AgentOverlay) {
 
     suspend fun tap(element: ScreenReader.Element): Boolean {
         overlay.tap(element.bounds)
@@ -102,6 +103,29 @@ class ScreenActions(private val service: AccessibilityService, private val overl
         )
     }
 
+    /**
+     * Moves a setting bar to [percent]. The bar's own action first; a home-made bar gets the
+     * finger, from the knob at [from] when that is known. Whether it moved is for the caller
+     * to read off the screen: apps accept both without doing anything.
+     */
+    suspend fun slide(element: ScreenReader.Element, percent: Int, from: Int?): Boolean {
+        val node = element.node.also { runCatching { it.refresh() } }
+        val b = element.bounds
+        val line = Sliders.drag(b.left, b.top, b.right, b.bottom, from, percent)
+        overlay.swipe(line)
+        val range = node.rangeInfo
+        if (range != null && range.max > range.min && AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS in node.actionList) {
+            val value = Sliders.valueAt(percent, range.min, range.max)
+            val args = Bundle().apply { putFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE, value) }
+            if (node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS.id, args)) return true
+        }
+        val path = Path().apply {
+            moveTo(line.fromX, line.fromY)
+            if (line.toX != line.fromX) lineTo(line.toX, line.toY)
+        }
+        return gesture(path, durationMs = if (line.toX != line.fromX) 600 else 80)
+    }
+
     /** The node's own action for [direction], or null when only a swipe is sure to go that way. */
     private fun nodeScrollAction(node: AccessibilityNodeInfo, direction: ScrollDirection): Int? {
         val offered = node.actionList.map { it.id }
@@ -155,7 +179,13 @@ class ScreenActions(private val service: AccessibilityService, private val overl
     }
 
     /** dispatchGesture with a timeout — its callback is not guaranteed to arrive. */
-    private suspend fun gesture(path: Path, durationMs: Long): Boolean = withTimeoutOrNull(durationMs + 1_500L) {
+    private suspend fun gesture(path: Path, durationMs: Long): Boolean {
+        val area = RectF().also { path.computeBounds(it, true) }
+        area.inset(-1f, -1f) // a tap is a single point, and those intersect nothing
+        return overlay.letThrough(area) { dispatch(path, durationMs) }
+    }
+
+    private suspend fun dispatch(path: Path, durationMs: Long): Boolean = withTimeoutOrNull(durationMs + 1_500L) {
         suspendCancellableCoroutine { cont ->
             val stroke = GestureDescription.StrokeDescription(path, 0, durationMs)
             val ok = service.dispatchGesture(

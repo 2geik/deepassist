@@ -13,6 +13,9 @@
                 <action android:name="com.deepassist.DUMP_SCREEN" />
                 <action android:name="com.deepassist.DEBUG_STT" />
                 <action android:name="com.deepassist.DEBUG_TTS" />
+                <action android:name="com.deepassist.DEBUG_UI" />
+                <action android:name="com.deepassist.MERGE_MEMORY" />
+                <action android:name="com.deepassist.FORGET_MEMORY" />
             </intent-filter>
         </receiver>
     </application>

@@ -16,7 +16,7 @@ class DndTool : Tool() {
     override val name = "set_ringer_mode"
     override val description =
         "Telefonun ses modunu ayarlar: sessiz, titreşim, normal veya sadece öncelikli. " +
-            "Telefonu sessize al, sesi aç gibi komutlar için kullan."
+            "Telefonu sessize al, titreşime al, sessizden çıkar gibi komutlar için; ses yükseltmek için set_volume."
     override val parameters = mapOf(
         "mode" to ToolProperty(
             type = "string",

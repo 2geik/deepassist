@@ -87,6 +87,37 @@ object ChatSession {
         fire()
     }
 
+    /** The answer being written: its bubble grows in place. */
+    @Synchronized
+    fun updateAssistant(text: String) {
+        val open = openAnswer()
+        if (open != null) {
+            open.text = text
+        } else {
+            dropTrailingTransient()
+            entries.add(Entry(Kind.ASSISTANT, text, partial = true))
+            lastKind = Kind.ASSISTANT
+        }
+        fire()
+    }
+
+    /** The answer is complete, or the user cut it: nothing more goes into its bubble. */
+    @Synchronized
+    fun finishAssistant() {
+        openAnswer()?.partial = false
+        fire()
+    }
+
+    /** What was being written is not the answer: a tool call followed it. */
+    @Synchronized
+    fun dropAssistant() {
+        openAnswer()?.let { open -> entries.removeAll { it === open } }
+        fire()
+    }
+
+    // Not always the last entry: the user may already be talking over it
+    private fun openAnswer(): Entry? = entries.lastOrNull { it.kind == Kind.ASSISTANT && it.partial }
+
     @Synchronized
     fun addStatus(text: String) {
         dropTrailingTransient()

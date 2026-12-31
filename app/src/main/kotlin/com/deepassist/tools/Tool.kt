@@ -27,7 +27,8 @@ abstract class Tool {
 
     /**
      * Keeps the soft waiting sound going while this tool runs. Only for lookups that
-     * neither speak nor take over the screen or audio (web search, weather...).
+     * neither speak nor take over the screen or audio (web search, weather...). The
+     * screen agent works in silence: it is seen at the side ([com.deepassist.agent.AgentOverlay]).
      */
     open val waitingTone: Boolean = false
 
@@ -70,7 +71,7 @@ abstract class Tool {
         @Volatile
         var bargeIn: (() -> com.deepassist.agent.AgentBargeIn)? = null
 
-        /** Set by the service: plays a feedback sound (shutter, agent step). */
+        /** Set by the service: plays a feedback sound (the camera's shutter). */
         @Volatile
         var playEarcon: ((com.deepassist.speech.Earcons.Sound) -> Unit)? = null
     }

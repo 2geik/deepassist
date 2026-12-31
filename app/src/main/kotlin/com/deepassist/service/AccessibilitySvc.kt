@@ -74,6 +74,8 @@ class AccessibilitySvc : AccessibilityService() {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
             AccessibilityEvent.TYPE_WINDOWS_CHANGED -> {
+                // Our own windows say nothing about the app the agent is waiting for
+                if (event.packageName == packageName) return
                 // Only a timestamp: the screen agent waits for the UI to go quiet
                 lastUiEventAt = SystemClock.elapsedRealtime()
                 return

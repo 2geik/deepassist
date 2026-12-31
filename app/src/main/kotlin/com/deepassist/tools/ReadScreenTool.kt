@@ -2,6 +2,7 @@ package com.deepassist.tools
 
 import android.app.KeyguardManager
 import android.util.Log
+import com.deepassist.agent.AgentOverlay
 import com.deepassist.agent.PanelControl
 import com.deepassist.agent.ScreenCapture
 import com.deepassist.agent.ScreenReader
@@ -41,8 +42,10 @@ class ReadScreenTool(private val llm: LlmClient) : Tool() {
             return spoken("Telefon kilitli. Kilit açıkken ekranı okuyabilirim.")
         }
 
-        PanelControl.stepAside()
+        val overlay = AgentOverlay(service)
         try {
+            overlay.attach("Ekrana bakıyorum")
+            PanelControl.stepAside()
             val screen = ScreenReader.read(service)
                 ?: return spoken("Ekranı okuyamadım.")
             Log.i(TAG, "read ${screen.packageName}: ${screen.elements.size} elements, poor=${screen.poor}")
@@ -54,7 +57,7 @@ class ReadScreenTool(private val llm: LlmClient) : Tool() {
                 )
             }
             // Little structure: look at a screenshot instead (memory only)
-            return when (val shot = ScreenCapture.take(service, screen.elements)) {
+            return when (val shot = overlay.unseen { ScreenCapture.take(service, screen.elements) }) {
                 is ScreenCapture.Result.Failed -> when (shot.reason) {
                     ScreenCapture.Reason.SECURE -> spoken("Bu uygulama ekranına bakmama izin vermiyor.")
                     else -> ToolResult(true, "EKRAN İÇERİĞİ (görüntü alınamadı, bulunanlar):\n" + screen.describe())
@@ -71,6 +74,7 @@ class ReadScreenTool(private val llm: LlmClient) : Tool() {
                 }
             }
         } finally {
+            overlay.detach()
             PanelControl.restore()
         }
     }

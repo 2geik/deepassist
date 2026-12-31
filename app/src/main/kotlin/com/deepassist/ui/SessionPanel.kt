@@ -1,13 +1,11 @@
 package com.deepassist.ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -16,10 +14,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -32,47 +32,66 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.deepassist.service.ChatSession
 import com.deepassist.service.VoiceActivity
-import com.deepassist.ui.theme.AnswerStyle
-import com.deepassist.ui.theme.AssistantFont
-import kotlin.math.PI
-import kotlin.math.abs
-import kotlin.math.sin
+import com.deepassist.ui.theme.LocalExtraColors
+import com.deepassist.ui.theme.WarmPalette
+
+/** How the panel is leaving, if it is. */
+enum class PanelExit {
+    /** On screen. */
+    NONE,
+
+    /** The conversation is over: it sinks away. */
+    DROP,
+
+    /** The agent takes over the phone: it shrinks towards the [AgentPill] at the side. */
+    TO_PILL
+}
+
+private const val SHORT_LABEL = 14
+
+/** The panel's leaving animation; the activity finishes after it. */
+const val PANEL_EXIT_MS = 240
 
 /**
- * The session panel: a cream sheet at the bottom with a live voice indicator,
- * the current step and the conversation. Swipe the handle up to fill the screen.
+ * The conversation: a card floating above the app behind it. It starts as nothing but the
+ * [VoiceDock] and grows with what is said. Swipe the handle up to fill the screen.
  */
 @Composable
 fun SessionPanel(
@@ -80,6 +99,7 @@ fun SessionPanel(
     phase: VoiceActivity.Phase,
     level: Float,
     expanded: Boolean,
+    exit: PanelExit,
     onExpand: () -> Unit,
     onCollapse: () -> Unit,
     onOutsideTap: () -> Unit,
@@ -90,16 +110,35 @@ fun SessionPanel(
         ?.takeIf { it.kind == ChatSession.Kind.STATUS || it.kind == ChatSession.Kind.LISTENING }
         ?.text
         ?.trimEnd('.', '…', ' ')
-    val label = step ?: when (phase) {
-        VoiceActivity.Phase.LISTENING -> "Dinliyorum"
-        VoiceActivity.Phase.THINKING -> "Düşünüyorum"
-        VoiceActivity.Phase.SPEAKING -> "Konuşuyorum"
-        VoiceActivity.Phase.IDLE -> null
-    }
+    val label = step ?: phaseLabel(phase)
+
+    var entered by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { entered = true }
+    val shown by animateFloatAsState(
+        targetValue = if (entered && exit == PanelExit.NONE) 1f else 0f,
+        animationSpec = if (exit == PanelExit.NONE) spring(dampingRatio = 0.86f, stiffness = 380f)
+        else tween(PANEL_EXIT_MS, easing = FastOutSlowInEasing),
+        label = "shown"
+    )
+    val margin by animateDpAsState(if (expanded) 0.dp else 10.dp, label = "margin")
+    val corner by animateDpAsState(if (expanded) 0.dp else 34.dp, label = "corner")
 
     Box(
         Modifier
             .fillMaxSize()
+            // A dusk at the foot of the screen lifts the card off a busy app; a little of it at
+            // the top keeps the white status bar icons readable over a light one
+            .drawBehind {
+                val dusk = shown.coerceIn(0f, 1f)
+                drawRect(
+                    Brush.verticalGradient(
+                        0f to WarmPalette.Ink.copy(alpha = 0.5f * dusk),
+                        0.09f to Color.Transparent,
+                        0.35f to Color.Transparent,
+                        1f to WarmPalette.Ink.copy(alpha = 0.42f * dusk)
+                    )
+                )
+            }
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
@@ -109,205 +148,194 @@ fun SessionPanel(
         Surface(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
+                .then(if (expanded) Modifier else Modifier.navigationBarsPadding())
+                .padding(horizontal = margin)
+                .padding(bottom = margin)
+                .graphicsLayer {
+                    val p = shown.coerceAtLeast(0f)
+                    alpha = (p * 1.6f).coerceAtMost(1f)
+                    if (exit == PanelExit.TO_PILL) {
+                        transformOrigin = TransformOrigin(1f, 0f)
+                        scaleX = 0.16f + 0.84f * p
+                        scaleY = 0.16f + 0.84f * p
+                        translationY = -(1f - p) * size.height * 0.6f
+                    } else {
+                        translationY = (1f - p) * (size.height * 0.5f).coerceAtMost(160.dp.toPx())
+                        scaleX = 0.94f + 0.06f * p
+                        scaleY = 0.94f + 0.06f * p
+                        transformOrigin = TransformOrigin(0.5f, 1f)
+                    }
+                }
                 .fillMaxWidth()
                 .then(if (expanded) Modifier.fillMaxHeight() else Modifier)
-                .animateContentSize(spring(stiffness = 500f))
-                // Taps on the sheet itself must not count as "outside"
+                // Taps on the card itself must not count as "outside"
                 .pointerInput(Unit) { detectTapGestures { } },
-            shape = if (expanded) RoundedCornerShape(0.dp) else RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerLowest,
-            shadowElevation = 16.dp
+            shape = RoundedCornerShape(corner),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            shadowElevation = 20.dp
         ) {
             Column(
                 Modifier
-                    .navigationBarsPadding()
-                    .then(if (expanded) Modifier.statusBarsPadding() else Modifier)
-                    .padding(horizontal = 20.dp)
-                    .padding(bottom = 18.dp)
+                    .then(if (expanded) Modifier.statusBarsPadding().navigationBarsPadding() else Modifier)
+                    .animateContentSize(spring(dampingRatio = 0.9f, stiffness = 420f))
+                    .padding(8.dp)
             ) {
                 AnimatedVisibility(visible = expanded, enter = fadeIn(), exit = fadeOut()) {
-                    ExpandedTopBar(onCollapse = onCollapse, onEnd = onEnd)
+                    ExpandedTopBar(onCollapse = onCollapse)
                 }
-                DragHandle(expanded = expanded, onExpand = onExpand, onCollapse = onCollapse)
-
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(top = 4.dp, bottom = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    VoiceBars(phase = phase, level = level)
-                    Spacer(Modifier.width(14.dp))
-                    Text(
-                        text = label.orEmpty(),
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 2,
-                        modifier = Modifier.weight(1f)
-                    )
-                    if (!expanded) {
-                        IconButton(onClick = onEnd) {
-                            Icon(
-                                Icons.Outlined.Close,
-                                contentDescription = "Asistanı kapat",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                if (!expanded && transcript.isNotEmpty()) DragHandle(onExpand = onExpand)
+                if (transcript.isNotEmpty() || expanded) {
+                    Transcript(
+                        items = transcript,
+                        modifier = if (expanded) {
+                            Modifier.weight(1f)
+                        } else {
+                            Modifier.heightIn(max = (LocalConfiguration.current.screenHeightDp * 0.46f).dp)
                         }
-                    }
+                    )
                 }
-
-                Transcript(
-                    items = transcript,
-                    modifier = if (expanded) {
-                        Modifier.weight(1f)
-                    } else {
-                        Modifier.heightIn(max = (LocalConfiguration.current.screenHeightDp * 0.45f).dp)
-                    }
-                )
+                VoiceDock(label = label, phase = phase, level = level, onEnd = onEnd)
             }
         }
     }
 }
 
+fun phaseLabel(phase: VoiceActivity.Phase): String = when (phase) {
+    VoiceActivity.Phase.LISTENING -> "Dinliyorum"
+    VoiceActivity.Phase.THINKING -> "Düşünüyorum"
+    VoiceActivity.Phase.SPEAKING -> "Konuşuyorum"
+    VoiceActivity.Phase.IDLE -> ""
+}
+
+/**
+ * What the assistant is doing right now, told by colour before words: terracotta while the
+ * microphone is open, a light tint while it speaks, plain sand while it thinks.
+ */
 @Composable
-private fun ExpandedTopBar(onCollapse: () -> Unit, onEnd: () -> Unit) {
+private fun VoiceDock(label: String, phase: VoiceActivity.Phase, level: Float, onEnd: () -> Unit) {
+    val extra = LocalExtraColors.current
+    val scheme = MaterialTheme.colorScheme
+    val listening = phase == VoiceActivity.Phase.LISTENING
+    val container by animateColorAsState(
+        when (phase) {
+            VoiceActivity.Phase.LISTENING -> extra.voice
+            VoiceActivity.Phase.SPEAKING -> scheme.primaryContainer
+            else -> scheme.surfaceContainerHigh
+        }, tween(260), label = "dock"
+    )
+    val light by animateColorAsState(
+        if (listening) extra.voiceGlow else container.copy(alpha = 0f), tween(260), label = "light"
+    )
+    val content by animateColorAsState(
+        when (phase) {
+            VoiceActivity.Phase.LISTENING -> extra.onVoice
+            VoiceActivity.Phase.SPEAKING -> scheme.onPrimaryContainer
+            else -> scheme.onSurface
+        }, tween(260), label = "content"
+    )
     Row(
         Modifier
             .fillMaxWidth()
-            .padding(top = 6.dp),
+            .clip(RoundedCornerShape(27.dp))
+            .voiceGlow(container, light)
+            .heightIn(min = 64.dp)
+            .padding(start = 20.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        IconButton(onClick = onCollapse) {
-            Icon(Icons.Outlined.KeyboardArrowDown, contentDescription = "Paneli küçült")
-        }
+        VoiceBars(phase = phase, level = level, height = 34.dp, color = if (listening) extra.onVoice else scheme.primary)
+        Spacer(Modifier.width(16.dp))
         Text(
-            "deepAssist",
-            style = MaterialTheme.typography.titleLarge.copy(fontFamily = AssistantFont),
+            text = label,
+            // A single word can be big; a whole step ("Hava durumuna bakıyorum") needs its two lines
+            style = if (label.length <= SHORT_LABEL) MaterialTheme.typography.titleLarge else MaterialTheme.typography.titleMedium,
+            color = content,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f)
         )
-        TextButton(onClick = onEnd) {
-            Text("Sohbeti bitir", color = MaterialTheme.colorScheme.error)
+        Spacer(Modifier.width(8.dp))
+        IconButton(
+            onClick = onEnd,
+            modifier = Modifier
+                .size(48.dp)
+                .background(content.copy(alpha = 0.12f), CircleShape)
+        ) {
+            Icon(AppIcons.Close, contentDescription = "Asistanı kapat", tint = content)
         }
     }
 }
 
 @Composable
-private fun DragHandle(expanded: Boolean, onExpand: () -> Unit, onCollapse: () -> Unit) {
-    val threshold = with(LocalDensity.current) { 48.dp.toPx() }
+private fun ExpandedTopBar(onCollapse: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = 12.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text("Sohbet", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
+        IconButton(onClick = onCollapse) { Icon(AppIcons.Down, contentDescription = "Paneli küçült") }
+    }
+}
+
+@Composable
+private fun DragHandle(onExpand: () -> Unit) {
+    val threshold = with(LocalDensity.current) { 40.dp.toPx() }
     val drag = remember { mutableFloatStateOf(0f) }
     Box(
         Modifier
             .fillMaxWidth()
-            .height(30.dp)
+            .height(24.dp)
             .semantics {
-                contentDescription = if (expanded) "Paneli küçült" else "Paneli büyüt"
-                onClick { if (expanded) onCollapse() else onExpand(); true }
+                contentDescription = "Paneli büyüt"
+                onClick { onExpand(); true }
             }
-            .pointerInput(expanded) {
+            .pointerInput(Unit) {
                 detectVerticalDragGestures(
                     onDragStart = { drag.floatValue = 0f },
-                    onDragEnd = {
-                        if (drag.floatValue < -threshold && !expanded) onExpand()
-                        else if (drag.floatValue > threshold && expanded) onCollapse()
-                    }
+                    onDragEnd = { if (drag.floatValue < -threshold) onExpand() }
                 ) { _, dy -> drag.floatValue += dy }
             },
         contentAlignment = Alignment.Center
     ) {
         Box(
             Modifier
-                .size(width = 40.dp, height = 4.dp)
-                .background(MaterialTheme.colorScheme.outline, RoundedCornerShape(2.dp))
+                .size(width = 36.dp, height = 5.dp)
+                .background(MaterialTheme.colorScheme.outline, CircleShape)
         )
-    }
-}
-
-/**
- * Five rounded bars: they follow the microphone while listening, breathe in a
- * slow wave while thinking and move livelier while speaking.
- */
-@Composable
-fun VoiceBars(phase: VoiceActivity.Phase, level: Float, modifier: Modifier = Modifier) {
-    val transition = rememberInfiniteTransition(label = "voice")
-    val t by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2 * PI).toFloat(),
-        animationSpec = infiniteRepeatable(tween(1400, easing = LinearEasing), RepeatMode.Restart),
-        label = "wave"
-    )
-    val smoothLevel by animateFloatAsState(level, spring(stiffness = 900f), label = "level")
-    val color = MaterialTheme.colorScheme.primary
-    val weights = floatArrayOf(0.55f, 0.85f, 1f, 0.8f, 0.6f)
-
-    Row(
-        modifier.height(36.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        for (i in 0 until 5) {
-            val fraction = when (phase) {
-                VoiceActivity.Phase.LISTENING ->
-                    0.22f + 0.78f * smoothLevel * weights[i] + 0.06f * sin(t * 2 + i)
-                VoiceActivity.Phase.THINKING ->
-                    0.28f + 0.32f * (1 + sin(t - i * 0.7f)) / 2
-                VoiceActivity.Phase.SPEAKING ->
-                    0.3f + 0.65f * abs(sin(t * 1.7f + i * 0.9f)) * weights[i]
-                VoiceActivity.Phase.IDLE -> 0.2f
-            }.coerceIn(0.15f, 1f)
-            Box(
-                Modifier
-                    .width(6.dp)
-                    .height((36 * fraction).dp)
-                    .background(color, RoundedCornerShape(3.dp))
-            )
-        }
     }
 }
 
 @Composable
 private fun Transcript(items: List<ChatSession.Entry>, modifier: Modifier) {
     val listState = rememberLazyListState()
-    LaunchedEffect(items.size, items.lastOrNull()?.text) {
-        if (items.isNotEmpty()) listState.animateScrollToItem(items.size - 1)
+    // A growing answer keeps its first line in view, until the user scrolls to read on
+    val lines by rememberUpdatedState(items)
+    var held by remember { mutableStateOf(false) }
+    LaunchedEffect(listState) {
+        listState.interactionSource.interactions.collect { if (it is DragInteraction.Start) held = true }
     }
-    LazyColumn(
-        modifier = modifier.fillMaxWidth(),
-        state = listState,
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        itemsIndexed(items) { _, entry ->
-            if (entry.kind == ChatSession.Kind.USER) UserLine(entry) else AssistantLine(entry.text)
+    LaunchedEffect(items.size) {
+        held = false
+        snapshotFlow { lines.lastOrNull()?.text }.collect {
+            if (lines.isNotEmpty() && !held) listState.animateScrollToItem(lines.size - 1)
         }
     }
-}
-
-@Composable
-private fun UserLine(entry: ChatSession.Entry) {
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-        Text(
-            text = entry.text,
-            style = MaterialTheme.typography.bodyLarge.copy(
-                fontStyle = if (entry.partial) FontStyle.Italic else FontStyle.Normal
-            ),
-            color = MaterialTheme.colorScheme.onPrimaryContainer,
-            modifier = Modifier
-                .widthIn(max = 300.dp)
-                .alpha(if (entry.partial) 0.75f else 1f)
-                .background(
-                    MaterialTheme.colorScheme.primaryContainer,
-                    RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 20.dp, bottomEnd = 6.dp)
-                )
-                .padding(horizontal = 14.dp, vertical = 9.dp)
-        )
+    val currentTurn = items.indexOfLast { it.kind == ChatSession.Kind.USER }
+    LazyColumn(
+        modifier = modifier
+            .fillMaxWidth()
+            .fadingEdges(listState, top = 28.dp),
+        state = listState,
+        contentPadding = PaddingValues(start = 12.dp, end = 8.dp, top = 6.dp, bottom = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        itemsIndexed(items) { i, entry ->
+            if (entry.kind == ChatSession.Kind.USER) {
+                UserBubble(entry.text, Modifier.animateItem(), partial = entry.partial)
+            } else {
+                AnswerText(entry.text, Modifier.animateItem(), past = i < currentTurn)
+            }
+        }
     }
-}
-
-@Composable
-private fun AssistantLine(text: String) {
-    Text(
-        text = text,
-        style = AnswerStyle,
-        color = MaterialTheme.colorScheme.onSurface,
-        modifier = Modifier.padding(end = 24.dp)
-    )
 }

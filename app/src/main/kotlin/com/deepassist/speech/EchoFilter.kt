@@ -41,6 +41,11 @@ class EchoFilter(spoken: String, private val mode: () -> Mode = { Mode.NORMAL })
         spokenWords = (spokenWords + words(spoken)).takeLast(KEEP_WORDS)
     }
 
+    /** The answer grew: [spoken] is all of it so far. */
+    fun update(spoken: String) {
+        spokenWords = words(spoken)
+    }
+
     fun judge(heard: String): Verdict {
         val heardWords = words(heard)
         if (heardWords.isEmpty()) return Verdict(false, 0, 0, 0)

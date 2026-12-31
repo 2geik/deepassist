@@ -27,10 +27,10 @@ import com.deepassist.data.SecureStore
 import com.deepassist.data.ToolCall
 import com.deepassist.data.ToolResult
 import com.deepassist.data.WhatsNew
-import com.deepassist.llm.AccumulatingToolCall
 import com.deepassist.llm.ChatApiClient
 import com.deepassist.llm.ChatProvider
 import com.deepassist.llm.LlmClient
+import com.deepassist.llm.StreamEvent
 import com.deepassist.llm.SystemPrompt
 import com.deepassist.llm.ToolParser
 import com.deepassist.speech.AndroidTts
@@ -39,7 +39,9 @@ import com.deepassist.speech.EchoFilter
 import com.deepassist.speech.AndroidStt
 import com.deepassist.speech.MetaStt
 import com.deepassist.speech.EmaTts
+import com.deepassist.speech.SpeechText
 import com.deepassist.speech.SttResult
+import com.deepassist.speech.WrittenAnswer
 import com.deepassist.agent.AgentBargeIn
 import com.deepassist.agent.ScreenAgent
 import com.deepassist.camera.LastPhoto
@@ -59,6 +61,8 @@ import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -66,6 +70,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -312,7 +318,7 @@ class AssistantForegroundService : Service() {
                 // With the panel on screen the app counts as in use, so Android grants the
                 // microphone type even when the service itself was restarted in the background
                 awaitPanel()
-                startForegroundCompat(buildNotification("Dinliyorum..."))
+                startForegroundCompat(buildNotification(computeStatusText()))
                 requestAudioFocus()
                 warnIfPowerTriggerBroken()
 
@@ -513,64 +519,24 @@ class AssistantForegroundService : Service() {
         VoiceActivity.set(VoiceActivity.Phase.THINKING)
         startWaitingTone()
         try {
-            updateNotification("Düşünüyorum...")
             overlayStatus("Düşünüyorum...")
             // The model wrote the whole answer, but the user heard only part of it
             val forModel = if (lastAnswerCutShort) "(Önceki cevabını sesli okurken sözünü kestim.) $text" else text
             lastAnswerCutShort = false
             conversation.addUserMessage(forModel)
 
-            var streamError: String? = null
-            var completedToolCalls: List<AccumulatingToolCall>? = null
-            var toolReasoning: String? = null
-            var spokeThinking = false
-            val content = StringBuilder()
-
-            llm.streamChat(conversation.getMessages(), toolRegistry.getDefinitions())
-                .collect { event ->
-                    when {
-                        event.error != null -> streamError = event.error
-
-                        event.finishReason == "tool_calls" -> {
-                            completedToolCalls = event.toolCalls
-                            toolReasoning = event.reasoning
-                        }
-
-                        event.finishReason == "stop" -> Unit
-
-                        // Early tool-call signal: speak the thinking phrase immediately,
-                        // before the tool arguments finish streaming
-                        event.toolCalls != null -> {
-                            if (!spokeThinking) {
-                                val toolName = event.toolCalls.firstOrNull()?.name
-                                val phrase = toolName?.let { toolRegistry.get(it)?.thinkingPhrase }
-                                if (!phrase.isNullOrBlank()) {
-                                    spokeThinking = true
-                                    updateNotification(phrase)
-                                    overlayStatus(phrase)
-                                    // A tool's fixed phrase: its audio is kept on the phone
-                                    speakAsync(phrase, cache = true)
-                                }
-                            }
-                        }
-
-                        event.contentDelta != null -> content.append(event.contentDelta)
-                    }
-                }
-
-            val error = streamError
-            if (error != null) {
-                handleError(error)
+            val turn = streamTurn(
+                llm.streamChat(conversation.getMessages(), toolRegistry.getDefinitions()),
+                announceTool = true,
+                ifEmpty = "Bir cevap üretemedim."
+            )
+            if (turn.error != null) {
+                handleError(turn.error)
                 return true
             }
-
-            val toolCalls = completedToolCalls
-            return if (!toolCalls.isNullOrEmpty()) {
-                runAgentLoop(toolCalls.map { it.toToolCall() }, spokeThinking, toolReasoning)
+            return if (turn.toolCalls.isNotEmpty()) {
+                runAgentLoop(turn.toolCalls, turn.phraseSpoken, turn.reasoning)
             } else {
-                val answer = content.toString().trim().ifBlank { "Bir cevap üretemedim." }
-                conversation.addAssistantMessage(answer)
-                showAndSpeak(answer)
                 false
             }
         } catch (e: CancellationException) {
@@ -583,6 +549,137 @@ class AssistantForegroundService : Service() {
         } finally {
             stopWaitingTone()
             processing.set(false)
+        }
+    }
+
+    /** One reply of the model. No [toolCalls] and no [error]: its answer was shown and spoken. */
+    private class ModelTurn(
+        val toolCalls: List<ToolCall> = emptyList(),
+        val reasoning: String? = null,
+        /** Something was already said before the tool runs. */
+        val phraseSpoken: Boolean = false,
+        val error: String? = null
+    )
+
+    /**
+     * Follows one reply as the model writes it: the text grows in the panel and the voice
+     * starts with the first whole sentence. Returns when the answer has been heard, or the
+     * user cut it; the model then stops writing too.
+     *
+     * @param announceTool speak a tool's fixed phrase as soon as its call shows up.
+     * @param ifEmpty the answer when the model gave neither words nor a tool call.
+     */
+    private suspend fun streamTurn(events: Flow<StreamEvent>, announceTool: Boolean, ifEmpty: String): ModelTurn {
+        val chatId = currentChatId
+        val answer = WrittenAnswer()
+        val speech = SpeechText()
+        var error: String? = null
+        var toolCalls: List<ToolCall> = emptyList()
+        var reasoning: String? = null
+        var toolSeen = false
+        var phraseSpoken = false
+        var kept = false
+        var firstWordAt = 0L
+
+        // Once: into the model's history and the saved chat
+        fun keep() {
+            if (kept || toolSeen || answer.written.isEmpty()) return
+            kept = true
+            conversation.addAssistantMessage(answer.written)
+            chatId?.let { id -> runCatching { chatHistory.append(id, "assistant", answer.shown().ifBlank { answer.written }) } }
+        }
+
+        try {
+            return coroutineScope {
+                var voice: Deferred<Spoken>? = null
+                lateinit var writing: Job
+                fun say(sentences: String) {
+                    if (sentences.isBlank()) return
+                    speech.add(sentences)
+                    if (voice == null) voice = async { speakAnswer(speech) { writing.cancel() } }
+                }
+
+                writing = launch(start = CoroutineStart.LAZY) {
+                    var lastShownAt = 0L
+                    events.collect { event ->
+                        when {
+                            event.error != null -> error = event.error
+
+                            event.finishReason == "tool_calls" -> {
+                                toolSeen = true
+                                toolCalls = event.toolCalls.orEmpty().map { it.toToolCall() }
+                                reasoning = event.reasoning
+                            }
+
+                            event.finishReason == "stop" -> Unit
+
+                            // Early tool-call signal: speak the thinking phrase immediately,
+                            // before the tool arguments finish streaming
+                            event.toolCalls != null -> {
+                                toolSeen = true
+                                // Words before a tool call are not the answer
+                                overlayDropAnswer()
+                                val phrase = event.toolCalls.firstOrNull()?.name
+                                    ?.let { toolRegistry.get(it)?.thinkingPhrase }
+                                if (announceTool && voice == null && !phrase.isNullOrBlank()) {
+                                    phraseSpoken = true
+                                    overlayStatus(phrase)
+                                    // A tool's fixed phrase: its audio is kept on the phone
+                                    speakAsync(phrase, cache = true)
+                                }
+                            }
+
+                            !event.contentDelta.isNullOrEmpty() && !toolSeen -> {
+                                val sentences = answer.add(event.contentDelta)
+                                val now = SystemClock.elapsedRealtime()
+                                if (firstWordAt == 0L) firstWordAt = now
+                                if (now - lastShownAt >= SHOW_EVERY_MS) {
+                                    overlayAnswer(answer.shown(), first = lastShownAt == 0L)
+                                    lastShownAt = now
+                                }
+                                sentences?.let { say(it) }
+                            }
+                        }
+                    }
+                }
+                writing.start()
+                writing.join()
+
+                if (!writing.isCancelled) {
+                    if (toolSeen) {
+                        overlayDropAnswer()
+                    } else {
+                        if (answer.written.isEmpty() && error == null) answer.add(ifEmpty)
+                        if (answer.written.isNotEmpty()) {
+                            overlayAnswer(answer.shown().ifBlank { answer.written }, first = true)
+                        }
+                        // After an error only the sentences that arrived whole are read
+                        if (error == null) say(answer.rest())
+                    }
+                }
+                if (firstWordAt != 0L && !toolSeen) {
+                    val took = SystemClock.elapsedRealtime() - firstWordAt
+                    DiagLog.event("LLM", "answer ${if (writing.isCancelled) "cut" else "written"} in $took ms, ${answer.written.length} chars")
+                }
+                speech.close()
+                overlayFinishAnswer()
+                keep()
+
+                val spoken = voice?.await()
+                if (spoken != null) {
+                    if (toolSeen) phraseSpoken = true
+                    if (spoken.cut) {
+                        // The user's words are the next request; a tool asked for meanwhile doesn't run
+                        noteCut(spoken)
+                        return@coroutineScope ModelTurn()
+                    }
+                }
+                if (!toolSeen) stopWaitingTone()
+                ModelTurn(toolCalls, reasoning, phraseSpoken, error)
+            }
+        } finally {
+            // The session may end while the model writes: what the user saw stays in the chat
+            keep()
         }
     }
 
@@ -646,24 +743,20 @@ class AssistantForegroundService : Service() {
                 return false
             }
 
-            updateNotification("Cevap hazırlanıyor...")
             overlayStatus("Cevap hazırlanıyor...")
-            val reply = llm.complete(conversation.getMessages(), toolRegistry.getDefinitions())
-            if (reply == null) {
+            val turn = streamTurn(
+                llm.streamFollowUp(conversation.getMessages(), toolRegistry.getDefinitions()),
+                announceTool = false,
+                ifEmpty = "İşlem tamamlandı."
+            )
+            if (turn.error != null) {
                 handleError("Yapay zekâdan cevap alınamadı.")
                 return true
             }
-
-            val nextCalls = reply.tool_calls
-            if (nextCalls.isNullOrEmpty()) {
-                val answer = reply.content?.trim().takeUnless { it.isNullOrBlank() } ?: "İşlem tamamlandı."
-                conversation.addAssistantMessage(answer)
-                showAndSpeak(answer)
-                return false
-            }
-            toolCalls = nextCalls
-            reasoning = reply.reasoning_content
-            phraseSpoken = false // each round announces its own first tool
+            if (turn.toolCalls.isEmpty()) return false
+            toolCalls = turn.toolCalls
+            reasoning = turn.reasoning
+            phraseSpoken = turn.phraseSpoken // each round announces its own first tool
         }
         handleError("İşlem çok fazla adım gerektirdi ve yarıda kesildi.")
         return true
@@ -705,7 +798,6 @@ class AssistantForegroundService : Service() {
             if (!spoke) {
                 tool.dynamicThinkingPhrase(args)?.takeIf { it.isNotBlank() }?.let { phrase ->
                     spoke = true
-                    updateNotification(phrase.take(120))
                     overlayStatus(phrase)
                     // Unchanged by the arguments: the tool's fixed phrase, kept on the phone
                     speakAsync(phrase, cache = phrase == tool.thinkingPhrase)
@@ -767,10 +859,9 @@ class AssistantForegroundService : Service() {
         stopWaitingTone()
         val clean = sanitizeForSpeech(question).ifBlank { question.trim() }
         if (PermissionsHelper.hasOverlay(this)) OverlayService.showMessage(this, clean)
-        updateNotification(clean.take(120))
         answerInterrupted = false
         awaitPhrase() // don't talk over a still-playing status phrase
-        val spoken = speakWithBargeIn(clean)
+        val spoken = speakWithBargeIn(SpeechText.of(clean))
         // Answered while the question was still being read out
         spoken.userText?.let { early ->
             overlayUser(early)
@@ -829,36 +920,44 @@ class AssistantForegroundService : Service() {
      * [cache]: a fixed phrase whose audio is kept on the phone after its first playback.
      */
     private suspend fun speak(text: String, cache: Boolean = false) {
-        if (!secureStore.voiceResponseEnabled || text.isBlank()) return
-        val budgetMs = (SPEAK_BASE_MS + text.length * SPEAK_PER_CHAR_MS).coerceAtMost(SPEAK_MAX_MS)
+        if (text.isNotBlank()) speak(SpeechText.of(text), if (cache) text else null)
+    }
+
+    /** Speaks [source], which may still be growing. [phrase]: the fixed phrase it is, if any. */
+    private suspend fun speak(source: SpeechText, phrase: String? = null) {
+        if (!secureStore.voiceResponseEnabled) return
         VoiceActivity.set(VoiceActivity.Phase.SPEAKING)
         coroutineScope {
             val timedOut = AtomicBoolean(false)
             // A TTS engine can silently drop an utterance or stall;
             // stopping playback unblocks both engines so the session moves on.
+            // The time starts over whenever more text arrives.
             val watchdog = launch {
-                delay(budgetMs)
-                timedOut.set(true)
-                Log.w(TAG, "speak watchdog fired after ${budgetMs}ms")
-                runCatching { emaTts.stop() }
-                runCatching { androidTts.stop() }
+                source.state.collectLatest {
+                    val budgetMs = (SPEAK_BASE_MS + it.text.length * SPEAK_PER_CHAR_MS).coerceAtMost(SPEAK_MAX_MS)
+                    delay(budgetMs)
+                    timedOut.set(true)
+                    Log.w(TAG, "speak watchdog fired after ${budgetMs}ms")
+                    runCatching { emaTts.stop() }
+                    runCatching { androidTts.stop() }
+                }
             }
             try {
                 val forcedAndroid = BuildConfig.DEBUG && debugTtsMode == SPEECH_MODE_ANDROID
-                val outcome = if (emaUsable() || (cache && !forcedAndroid && emaTts.hasCached(text))) {
-                    emaTts.speak(text, cache)
+                val outcome = if (emaUsable() || (phrase != null && !forcedAndroid && emaTts.hasCached(phrase))) {
+                    emaTts.speak(source, phrase)
                 } else {
                     EmaTts.Outcome.FAILED
                 }
                 if (outcome == EmaTts.Outcome.NOT_TURKISH && !timedOut.get() && !answerInterrupted) {
-                    androidTts.speak(text)
+                    speakOnAndroid(source) { timedOut.get() }
                 } else if (outcome == EmaTts.Outcome.FAILED && !timedOut.get() && !answerInterrupted) {
                     if (!ttsOnDevice && emaUsable()) {
                         ttsOnDevice = true
                         emaDownUntil = SystemClock.elapsedRealtime() + FALLBACK_HOLD_MS
                         DiagLog.event("Speech", "TTS fallback android")
                     }
-                    androidTts.speak(text)
+                    speakOnAndroid(source) { timedOut.get() }
                 }
             } finally {
                 watchdog.cancel()
@@ -866,6 +965,16 @@ class AssistantForegroundService : Service() {
                     VoiceActivity.set(if (processing.get()) VoiceActivity.Phase.THINKING else VoiceActivity.Phase.IDLE)
                 }
             }
+        }
+    }
+
+    /** Android's voice from the start of [source], going on as more arrives until it is stopped. */
+    private suspend fun speakOnAndroid(source: SpeechText, timedOut: () -> Boolean) {
+        var read = 0
+        while (!answerInterrupted && !timedOut()) {
+            val text = source.next(read) ?: return
+            read += text.length
+            if (!androidTts.speak(text)) return
         }
     }
 
@@ -884,49 +993,66 @@ class AssistantForegroundService : Service() {
         val clean = sanitizeForSpeech(text).ifBlank { text }
         overlayAssistant(clean)
         currentChatId?.let { id -> runCatching { chatHistory.append(id, "assistant", clean) } }
+        val spoken = speakAnswer(SpeechText.of(clean)) { }
+        if (spoken.cut) noteCut(spoken)
+    }
+
+    /** Speaks the final answer; [onCut] runs the moment the user starts talking over it. */
+    private suspend fun speakAnswer(speech: SpeechText, onCut: () -> Unit): Spoken {
+        stopWaitingTone()
         answerInterrupted = false
         answerSpeaking = true
         val spoken = try {
             awaitPhrase()
-            speakWithBargeIn(clean)
+            speakWithBargeIn(speech, onCut)
         } finally {
             answerSpeaking = false
         }
-        if (spoken.cut) {
-            lastAnswerCutShort = true
-            bargedInText = spoken.userText
-            // Don't let the "listening" chime follow the cut-off voice too closely
-            if (spoken.userText == null) delay(INTERRUPT_SETTLE_MS)
-        }
+        if (spoken.cut) onCut() // cut with the assist gesture
+        return spoken
+    }
+
+    private suspend fun noteCut(spoken: Spoken) {
+        lastAnswerCutShort = true
+        bargedInText = spoken.userText
+        // Don't let the "listening" chime follow the cut-off voice too closely
+        if (spoken.userText == null) delay(INTERRUPT_SETTLE_MS)
     }
 
     private class Spoken(val cut: Boolean, val userText: String?)
 
     /**
-     * Speaks [text] while the microphone listens for the user talking over it
+     * Speaks [speech] while the microphone listens for the user talking over it
      * (barge-in), e.g. "birinciyi aç" while YouTube options are still being read
-     * out. The recognizer's transcripts are compared with [text] so the voice
+     * out. The recognizer's transcripts are compared with it so the voice
      * coming back through the microphone doesn't count ([EchoFilter]). When the
      * user cuts in, the voice stops and their words become the result.
      */
-    private suspend fun speakWithBargeIn(text: String): Spoken {
+    private suspend fun speakWithBargeIn(speech: SpeechText, onCut: () -> Unit = {}): Spoken {
         try {
             // Cut (assist gesture) while the status phrase before it still played
             if (answerInterrupted) return Spoken(true, null)
-            if (!bargeInUsable(text)) {
-                speak(text)
+            if (!bargeInUsable()) {
+                speak(speech)
                 return Spoken(answerInterrupted, null)
             }
             return coroutineScope {
                 val bargedIn = AtomicBoolean(false)
+                val echo = EchoFilter("")
+                // The answer may still be growing: every word given to the voice can come back
+                val growing = launch { speech.state.collect { echo.update(it.text) } }
                 val listener = async {
+                    // Short answers end before anyone could cut in
+                    if (!speech.reaches(BARGE_IN_MIN_CHARS)) return@async null
+                    echo.update(speech.state.value.text)
                     metaStt.listen(
                         onPartial = { partial -> overlayUserPartial(partial) },
                         onSpeechEnd = { speechEnded() },
-                        echo = EchoFilter(text),
+                        echo = echo,
                         onBargeIn = {
                             bargedIn.set(true)
                             cutVoice("barge-in")
+                            onCut()
                             // The user is already talking: no start chime, but the end chime will play
                             listenEndPlayed = false
                             VoiceActivity.set(VoiceActivity.Phase.LISTENING)
@@ -935,7 +1061,8 @@ class AssistantForegroundService : Service() {
                         }
                     )
                 }
-                speak(text)
+                speak(speech)
+                growing.cancel()
                 if (!bargedIn.get()) {
                     listener.cancel()
                     return@coroutineScope Spoken(answerInterrupted, null)
@@ -968,6 +1095,7 @@ class AssistantForegroundService : Service() {
     private val agentBargeInHooks = object : AgentBargeIn.Hooks {
         override fun usable() = metaUsable() && PermissionsHelper.hasMicrophone(this@AssistantForegroundService)
 
+        // The agent works without a sound of its own, so any music is another app's
         override fun mediaPlaying() =
             (getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.isMusicActive == true
 
@@ -994,9 +1122,9 @@ class AssistantForegroundService : Service() {
         override fun now() = SystemClock.elapsedRealtime()
     }
 
-    /** Short answers end before anyone could cut in; Android's recognizer can't run beside the voice. */
-    private fun bargeInUsable(text: String): Boolean =
-        text.length >= BARGE_IN_MIN_CHARS && secureStore.voiceResponseEnabled &&
+    /** Android's recognizer can't run beside the voice. */
+    private fun bargeInUsable(): Boolean =
+        secureStore.voiceResponseEnabled &&
             metaUsable() && PermissionsHelper.hasMicrophone(this)
 
     /**
@@ -1117,16 +1245,19 @@ class AssistantForegroundService : Service() {
         if (PermissionsHelper.hasOverlay(this)) OverlayService.showMessage(this, text)
     }
 
+    private fun overlayAnswer(text: String, first: Boolean) {
+        if (PermissionsHelper.hasOverlay(this)) OverlayService.showAnswer(this, text, first)
+    }
+
+    private fun overlayFinishAnswer() = OverlayService.finishAnswer()
+
+    private fun overlayDropAnswer() = OverlayService.dropAnswer()
+
     private fun overlayStatus(text: String) {
         if (PermissionsHelper.hasOverlay(this)) OverlayService.showStatus(this, text)
     }
 
-    private fun sanitizeForSpeech(text: String): String = text
-        .replace(Regex("```[\\s\\S]*?```"), " ")
-        .replace(Regex("\\[([^\\]]*)]\\([^)]*\\)"), "$1")
-        .replace(Regex("[*_~`#>]+"), "")
-        .replace(Regex("[ \\t]+"), " ")
-        .trim()
+    private fun sanitizeForSpeech(text: String): String = WrittenAnswer.clean(text)
 
     private suspend fun handleError(message: String) {
         stopWaitingTone()
@@ -1227,7 +1358,6 @@ class AssistantForegroundService : Service() {
 
     private fun startListeningFeedback(text: String) {
         listenEndPlayed = false
-        updateNotification(text.take(120))
         if (PermissionsHelper.hasOverlay(this)) OverlayService.showListening(this, text)
         VoiceActivity.set(VoiceActivity.Phase.LISTENING)
         Haptics.listenStart(this)
@@ -1247,7 +1377,7 @@ class AssistantForegroundService : Service() {
      */
     private fun startWaitingTone() {
         if (waitingJob?.isActive == true) return
-        waitingPaused = false
+        // waitingPaused stays as it is: a tool that asked a question may still be running
         waitingJob = serviceScope.launch {
             delay(WAIT_TONE_FIRST_MS) // after the "listening ended" chime
             while (isActive) {
@@ -1297,7 +1427,7 @@ class AssistantForegroundService : Service() {
             missing.add("erişilebilirlik servisi durdu, ayarlardan kapatıp açın")
         }
         if (!PermissionsHelper.isNotificationListenerEnabled(this)) missing.add("bildirim erişimi")
-        return if (missing.isEmpty()) "Dinlemede..." else "Eksik: ${missing.joinToString(", ")}"
+        return if (missing.isEmpty()) READY_TEXT else "Eksik: ${missing.joinToString(", ")}"
     }
 
     /**
@@ -1372,6 +1502,10 @@ class AssistantForegroundService : Service() {
         )
     }
 
+    /**
+     * Android requires one while the service runs. It stays the same line all day: what the
+     * assistant is doing or saying belongs on the panel, not in the notification shade.
+     */
     private fun buildNotification(text: String): Notification {
         val tapIntent = PendingIntent.getForegroundService(
             this, 0,
@@ -1386,14 +1520,18 @@ class AssistantForegroundService : Service() {
         )
         return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("deepAssist")
-            .setContentText(text)
-            .setStyle(Notification.BigTextStyle().bigText(text))
+            .setContentTitle(if (text == READY_TEXT) text else "deepAssist")
+            .apply {
+                // Android writes the app's name above it anyway
+                if (text != READY_TEXT) setContentText(text).setStyle(Notification.BigTextStyle().bigText(text))
+            }
             .setContentIntent(tapIntent)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setShowWhen(false)
+            .setColor(getColor(R.color.ic_launcher_background))
             .addAction(
-                Notification.Action.Builder(null, "Ayarlar", settingsIntent).build()
+                Notification.Action.Builder(null, "Uygulamayı aç", settingsIntent).build()
             )
             .build()
     }
@@ -1476,6 +1614,9 @@ class AssistantForegroundService : Service() {
         @Volatile
         var sessionActive = false
 
+        /** The microphone is closed between conversations, and the notification must not claim otherwise. */
+        private const val READY_TEXT = "Konuşmak için dokun"
+
         private const val STATE_PREFS = "deepassist_state"
         private const val KEY_A11Y_WARNED_AT = "a11y_warned_at"
         private const val A11Y_WARN_INTERVAL_MS = 6 * 60 * 60 * 1000L
@@ -1511,6 +1652,8 @@ class AssistantForegroundService : Service() {
         private const val FALLBACK_HOLD_MS = 2 * 60 * 1000L
 
         private const val PREVIOUS_SESSION_JOIN_MS = 2_000L
+        /** A streamed answer is redrawn at most this often. */
+        private const val SHOW_EVERY_MS = 80L
         /** Answers shorter than this are not listened over (barge-in). */
         private const val BARGE_IN_MIN_CHARS = 60
 

@@ -1,7 +1,10 @@
 package com.deepassist
 
+import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -10,16 +13,18 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -27,19 +32,24 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import com.deepassist.data.SecureStore
+import com.deepassist.service.AccessibilitySvc
+import com.deepassist.service.MessageListenerService
+import com.deepassist.ui.AppIcons
+import com.deepassist.ui.GroupSheet
+import com.deepassist.ui.GroupTitle
 import com.deepassist.ui.ScreenHeader
-import com.deepassist.ui.SectionCard
+import com.deepassist.ui.ScreenPadding
+import com.deepassist.ui.fadingEdges
 import com.deepassist.ui.theme.LocalExtraColors
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.CheckCircle
-import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.Icon
 import com.deepassist.util.PermissionsHelper
+import com.deepassist.util.Readiness
+
+/** One permission: [granted] is null when the phone doesn't let an app read it. */
+private class Permission(val title: String, val why: String, val granted: Boolean?, val open: () -> Unit)
 
 @Composable
 fun SettingsScreen(
@@ -51,276 +61,231 @@ fun SettingsScreen(
     val context = LocalContext.current
     var voiceEnabled by remember { mutableStateOf(secureStore.voiceResponseEnabled) }
     var framingGuide by remember { mutableStateOf(secureStore.framingGuideEnabled) }
-
-    val hasRuntime = remember(refreshTick) { PermissionsHelper.hasAllRuntimePermissions(context) }
-    val hasCallLog = remember(refreshTick) { PermissionsHelper.hasCallLog(context) }
-    val hasOverlay = remember(refreshTick) { PermissionsHelper.hasOverlay(context) }
-    val hasAccessibility = remember(refreshTick) { PermissionsHelper.isAccessibilityEnabled(context) }
-    val accessibilityStalled = remember(refreshTick) {
-        com.deepassist.service.AccessibilitySvc.isStalled(context)
+    val permissions = remember(refreshTick) {
+        permissionsOf(context, onRequestRuntimePermissions, onRequestCallLogPermission)
     }
-    val ignoresBattery = remember(refreshTick) { PermissionsHelper.isIgnoringBatteryOptimizations(context) }
+    val scroll = rememberScrollState()
+    val missing = permissions.filter { it.granted == false }
+    val unknown = permissions.filter { it.granted == null }
+    val granted = permissions.filter { it.granted == true }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
+            .fadingEdges(scroll, bottom = 28.dp)
+            .verticalScroll(scroll)
     ) {
-        ScreenHeader(title = "Ayarlar", subtitle = "Görme engelliler için sesli asistan")
+        ScreenHeader(title = "Ayarlar")
 
-        SectionCard(title = "Ses") {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text("Sesli yanıt", style = MaterialTheme.typography.bodyLarge)
-                    Text(
-                        "Cevaplar sesli olarak okunur",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Switch(
-                    checked = voiceEnabled,
-                    onCheckedChange = {
-                        voiceEnabled = it
-                        secureStore.voiceResponseEnabled = it
-                    }
+        // What needs doing comes first; what already works is a short list at the end
+        if (missing.isNotEmpty()) {
+            GroupSheet(color = MaterialTheme.colorScheme.primaryContainer) {
+                Text(
+                    "Tamamlanması gerekenler",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.padding(start = 18.dp, end = 18.dp, top = 10.dp, bottom = 2.dp)
                 )
+                missing.forEach { MissingRow(it) }
             }
         }
 
-        SectionCard(title = "Kamera") {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text("Okurken yönlendir", style = MaterialTheme.typography.bodyLarge)
-                    Text(
-                        "Belge okurken \"biraz sola çevir, yaklaştır\" diye tarif eder, yazı tam görününce okur",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+        GroupTitle("Tercihler")
+        GroupSheet {
+            SwitchRow(
+                title = "Sesli yanıt",
+                detail = "Cevaplar yüksek sesle okunur",
+                checked = voiceEnabled,
+                onChange = {
+                    voiceEnabled = it
+                    secureStore.voiceResponseEnabled = it
                 }
-                Switch(
-                    checked = framingGuide,
-                    onCheckedChange = {
-                        framingGuide = it
-                        secureStore.framingGuideEnabled = it
-                    }
-                )
-            }
-        }
-
-        SectionCard(title = "İzinler") {
-        PermissionRow(
-            title = "Temel izinler",
-            subtitle = "Mikrofon, rehber, arama, SMS, kamera, konum, bildirim",
-            granted = hasRuntime,
-            onRequest = onRequestRuntimePermissions
-        )
-        PermissionRow(
-            title = "Arama kayıtları (çağrı geçmişi)",
-            subtitle = "Gelen, giden, cevapsız aramaları okumak için",
-            granted = hasCallLog,
-            onRequest = onRequestCallLogPermission
-        )
-        PermissionRow(
-            title = "Ekran üstü gösterim",
-            subtitle = "Cevap kutusunun görünmesi için",
-            granted = hasOverlay,
-            onRequest = {
-                runCatching {
-                    context.startActivity(
-                        Intent(
-                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                            Uri.parse("package:${context.packageName}")
-                        )
-                    )
-                }
-            }
-        )
-        PermissionRow(
-            title = "Erişilebilirlik servisi",
-            subtitle = if (accessibilityStalled) {
-                "Servis durmuş: listede deepAssist'i kapatıp tekrar açın"
-            } else {
-                "Bildirim okuma ve güç tuşu tetikleme için"
-            },
-            granted = hasAccessibility && !accessibilityStalled,
-            onRequest = {
-                runCatching {
-                    context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                }
-            }
-        )
-        PermissionRow(
-            title = "Bildirim erişimi",
-            subtitle = "WhatsApp mesajlarını okuma ve bildirimden cevap verme için",
-            granted = remember(refreshTick) { PermissionsHelper.isNotificationListenerEnabled(context) },
-            onRequest = {
-                val component = android.content.ComponentName(
-                    context,
-                    com.deepassist.service.MessageListenerService::class.java
-                ).flattenToString()
-                runCatching {
-                    if (android.os.Build.VERSION.SDK_INT < 30) error("no detail screen")
-                    context.startActivity(
-                        Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS)
-                            .putExtra(Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME, component)
-                    )
-                }.onFailure {
-                    runCatching {
-                        context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-                    }
-                }
-            }
-        )
-        PermissionRow(
-            title = "Pil optimizasyonu kapalı",
-            subtitle = "Arka planda sürekli çalışabilmek için",
-            granted = ignoresBattery,
-            onRequest = {
-                runCatching {
-                    context.startActivity(
-                        Intent(
-                            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                            Uri.parse("package:${context.packageName}")
-                        )
-                    )
-                }.onFailure {
-                    runCatching {
-                        context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                    }
-                }
-            }
-        )
-
-        // Full-screen intent permission (Android 14+)
-        if (android.os.Build.VERSION.SDK_INT >= 34) {
-            val canUseFsi = remember(refreshTick) { PermissionsHelper.canUseFullScreenIntent(context) }
-            PermissionRow(
-                title = "Tam ekran bildirim",
-                subtitle = "Kilit ekranında asistanın açılabilmesi için",
-                granted = canUseFsi,
-                onRequest = {
-                    runCatching {
-                        context.startActivity(
-                            Intent(
-                                Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
-                                Uri.parse("package:${context.packageName}")
-                            )
-                        )
-                    }
+            )
+            SwitchRow(
+                title = "Okurken yönlendir",
+                detail = "Kamerayla belge okurken “biraz sola çevir, yaklaştır” diye tarif eder",
+                checked = framingGuide,
+                onChange = {
+                    framingGuide = it
+                    secureStore.framingGuideEnabled = it
                 }
             )
         }
 
+        GroupTitle("Asistanı açmak")
+        Text(
+            "Güç tuşuna iki kez bas, ana ekran tuşunu basılı tut ya da bildirimlerdeki deepAssist satırına dokun. " +
+                "Tınıyı duyunca konuş.",
+            style = MaterialTheme.typography.bodyLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = ScreenPadding)
+        )
+
+        GroupTitle("İzinler")
+        GroupSheet {
+            granted.forEach { GrantedRow(it) }
+            unknown.forEach { UnknownRow(it) }
         }
 
-        // Xiaomi-specific extra permissions
-        if (android.os.Build.MANUFACTURER.equals("xiaomi", ignoreCase = true)) SectionCard(title = "Xiaomi") {
-            PermissionRow(
-                title = "Xiaomi ek izinleri",
-                subtitle = "Kilit ekranında göster + Arka planda açılır pencere",
-                granted = false, // no reliable granted-check for MIUI perms
-                onRequest = {
-                    runCatching {
-                        context.startActivity(
-                            Intent("miui.intent.action.APP_PERM_EDITOR").apply {
-                                setClassName(
-                                    "com.miui.securitycenter",
-                                    "com.miui.permcenter.permissions.PermissionsEditorActivity"
-                                )
-                                putExtra("extra_pkgname", context.packageName)
-                            }
-                        )
-                    }.onFailure {
-                        runCatching {
-                            context.startActivity(
-                                Intent(
-                                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                    Uri.parse("package:${context.packageName}")
-                                )
-                            )
-                        }
-                    }
-                }
-            )
-        }
-
-        SectionCard(title = "Asistan") {
-            Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
-                Text(
-                    "Güç tuşuna iki kez bas, ana ekran tuşunu basılı tut ya da bildirimdeki " +
-                        "deepAssist satırına dokun. Tınıyı duyunca konuşabilirsin.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Spacer(Modifier.height(12.dp))
-                OutlinedButton(
-                    onClick = {
-                        runCatching {
-                            context.startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                ) { Text("Varsayılan asistan yap") }
-            }
-        }
-
-        SectionCard(title = "Hakkında") {
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text("Sürüm", style = MaterialTheme.typography.bodyLarge)
-                Text(
-                    "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
-        Spacer(Modifier.height(24.dp))
+        Text(
+            "deepAssist ${BuildConfig.VERSION_NAME}",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = ScreenPadding, vertical = 20.dp)
+        )
     }
 }
 
 @Composable
-private fun PermissionRow(
-    title: String,
-    subtitle: String,
-    granted: Boolean,
-    onRequest: () -> Unit
-) {
+private fun SwitchRow(title: String, detail: String, checked: Boolean, onChange: (Boolean) -> Unit) {
     Row(
-        modifier = Modifier
+        Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
+            .toggleable(value = checked, role = Role.Switch, onValueChange = onChange)
+            .padding(horizontal = 18.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.bodyLarge)
-            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, style = MaterialTheme.typography.titleMedium)
+            Text(detail, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        Spacer(Modifier.width(12.dp))
-        if (granted) {
-            Icon(
-                Icons.Outlined.CheckCircle,
-                contentDescription = "Verildi",
-                tint = LocalExtraColors.current.success
-            )
-        } else {
-            FilledTonalButton(onClick = onRequest) { Text("Aç") }
-        }
+        Spacer(Modifier.width(14.dp))
+        Switch(checked = checked, onCheckedChange = null)
     }
 }
+
+@Composable
+private fun MissingRow(permission: Permission) {
+    Column(Modifier.padding(horizontal = 18.dp, vertical = 10.dp)) {
+        Text(permission.title, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onPrimaryContainer)
+        Text(permission.why, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onPrimaryContainer)
+        Spacer(Modifier.height(8.dp))
+        Button(onClick = permission.open) { Text("Ayarla", style = MaterialTheme.typography.labelLarge) }
+    }
+}
+
+@Composable
+private fun GrantedRow(permission: Permission) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .padding(horizontal = 18.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(permission.title, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+        Spacer(Modifier.width(12.dp))
+        Icon(AppIcons.Check, contentDescription = "Verildi", tint = LocalExtraColors.current.success)
+    }
+}
+
+@Composable
+private fun UnknownRow(permission: Permission) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = 18.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(permission.title, style = MaterialTheme.typography.bodyLarge)
+            Text(permission.why, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        TextButton(onClick = permission.open) { Text("Bak", style = MaterialTheme.typography.labelLarge) }
+    }
+}
+
+private fun permissionsOf(
+    context: Context,
+    requestRuntime: () -> Unit,
+    requestCallLog: () -> Unit
+): List<Permission> = buildList {
+    val ownPage = Uri.parse("package:${context.packageName}")
+    add(
+        Permission(
+            "Temel izinler", "Mikrofon, rehber, arama, SMS, kamera, konum ve bildirim",
+            PermissionsHelper.hasAllRuntimePermissions(context), requestRuntime
+        )
+    )
+    add(
+        Permission(
+            "Arama kayıtları", "Gelen, giden ve cevapsız aramaları okumak için",
+            PermissionsHelper.hasCallLog(context), requestCallLog
+        )
+    )
+    add(
+        Permission(
+            "Ekran üstü gösterim", "Sohbetin başka uygulamaların üstünde açılması için",
+            PermissionsHelper.hasOverlay(context)
+        ) { context.open(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, ownPage)) }
+    )
+    val stalled = AccessibilitySvc.isStalled(context)
+    add(
+        Permission(
+            "Erişilebilirlik servisi",
+            if (stalled) "Servis durmuş: açılan listede deepAssist'i kapatıp yeniden aç"
+            else "Güç tuşuyla açılması ve telefonu senin yerine kullanması için",
+            PermissionsHelper.isAccessibilityEnabled(context) && !stalled
+        ) { context.open(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+    )
+    add(
+        Permission(
+            "Bildirim erişimi", "WhatsApp mesajlarını okuyup bildirimden cevap vermek için",
+            PermissionsHelper.isNotificationListenerEnabled(context)
+        ) {
+            val listener = ComponentName(context, MessageListenerService::class.java).flattenToString()
+            val opened = Build.VERSION.SDK_INT >= 30 && context.open(
+                Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS)
+                    .putExtra(Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME, listener)
+            )
+            if (!opened) context.open(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+        }
+    )
+    val unrestricted = PermissionsHelper.isIgnoringBatteryOptimizations(context)
+    add(
+        Permission(
+            if (unrestricted) "Pil kısıtlaması kapalı" else "Pil kısıtlamasını kapat",
+            "Arka planda sürekli hazır beklemesi için",
+            unrestricted
+        ) {
+            val opened = context.open(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, ownPage))
+            if (!opened) context.open(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+        }
+    )
+    if (Build.VERSION.SDK_INT >= 34) {
+        add(
+            Permission(
+                "Tam ekran bildirim", "Kilit ekranında açılabilmesi için",
+                PermissionsHelper.canUseFullScreenIntent(context)
+            ) { context.open(Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT, ownPage)) }
+        )
+    }
+    add(
+        Permission(
+            "Varsayılan asistan", "Ana ekran tuşunu basılı tutunca açılması için",
+            Readiness.isDefaultAssistant(context)
+        ) { context.open(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS)) }
+    )
+    if (Build.MANUFACTURER.equals("xiaomi", ignoreCase = true)) {
+        add(
+            Permission(
+                "Xiaomi izinleri",
+                "“Kilit ekranında göster” ve “Arka planda açılır pencere” açık olmalı; deepAssist bunları göremiyor",
+                granted = null
+            ) {
+                val opened = context.open(
+                    Intent("miui.intent.action.APP_PERM_EDITOR")
+                        .setClassName(
+                            "com.miui.securitycenter",
+                            "com.miui.permcenter.permissions.PermissionsEditorActivity"
+                        )
+                        .putExtra("extra_pkgname", context.packageName)
+                )
+                if (!opened) context.open(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, ownPage))
+            }
+        )
+    }
+}
+
+/** @return false when this phone has no such settings page. */
+private fun Context.open(intent: Intent): Boolean = runCatching { startActivity(intent) }.isSuccess

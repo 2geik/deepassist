@@ -55,6 +55,8 @@ object AgentSafety {
         "com.android.settings", "com.miui.securitycenter", "com.android.permissioncontroller",
         "com.google.android.permissioncontroller", "com.miui.powerkeeper", "com.xiaomi.misettings"
     )
+    fun isSettingsApp(packageName: String): Boolean = packageName in settingsPackages
+
     private val blockedInSettings = listOf(
         "erişilebilirlik", "accessibility", "bildirim erişimi", "notification access",
         "zorla durdur", "force stop", "verileri temizle", "veriyi temizle", "depolamayı temizle", "clear data", "clear storage",
@@ -85,6 +87,20 @@ object AgentSafety {
             return "Silme ve sıfırlama gibi geri alınamayan işlemleri yapmıyorum."
         }
         return null
+    }
+
+    private val slideToAct = listOf("kaydır", "swipe", "slide to")
+
+    /**
+     * Why this bar is never moved, or null for an ordinary setting. "Ödemek için kaydır"
+     * is a button in disguise: it pays, sends or deletes when the knob reaches the end.
+     */
+    fun blockedSlide(packageName: String, label: String, viewId: String? = null): String? {
+        val n = normalized(label)
+        if (classifyTap(label, viewId) != Sensitive.NONE || slideToAct.any { n.contains(it) }) {
+            return "Kaydırarak onaylanan adımları ben yapmıyorum, bunu senin yapman gerekiyor."
+        }
+        return blockedTap(packageName, label, checked = null)
     }
 
     /** Phrases and long words match anywhere; short single words only as whole words ("pin"). */

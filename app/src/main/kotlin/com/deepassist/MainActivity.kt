@@ -4,33 +4,46 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Home
-import androidx.compose.material.icons.outlined.Person
-import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.Modifier
-import com.deepassist.ui.theme.DeepAssistTheme
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.deepassist.data.ChatHistoryStore
+import com.deepassist.data.ChatSummary
 import com.deepassist.data.SecureStore
 import com.deepassist.service.AssistantForegroundService
+import com.deepassist.ui.AppIcons
+import com.deepassist.ui.theme.DeepAssistTheme
 import com.deepassist.util.PermissionsHelper
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
 
@@ -83,19 +96,28 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun AppScaffold() {
         val screen = currentScreen.value
+        val tick = refreshTick.intValue
         val goTo: (Screen) -> Unit = {
             currentScreen.value = it
             refreshTick.intValue++
+        }
+        // Kept here, so coming back from a chat finds the list where it was left
+        var chats by remember { mutableStateOf<List<ChatSummary>?>(null) }
+        val chatListState = rememberLazyListState()
+        LaunchedEffect(tick) {
+            chats = withContext(Dispatchers.IO) {
+                runCatching { ChatHistoryStore.get(this@MainActivity).list() }.getOrDefault(emptyList())
+            }
         }
         Scaffold(
             containerColor = MaterialTheme.colorScheme.background,
             bottomBar = {
                 // A chat opened from the list is a full screen of its own
                 if (screen !is Screen.Detail) {
-                    NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainer) {
-                        NavItem("Sohbetler", Icons.Outlined.Home, screen == Screen.Home) { goTo(Screen.Home) }
-                        NavItem("Hafıza", Icons.Outlined.Person, screen == Screen.Memory) { goTo(Screen.Memory) }
-                        NavItem("Ayarlar", Icons.Outlined.Settings, screen == Screen.Settings) { goTo(Screen.Settings) }
+                    NavigationBar(containerColor = MaterialTheme.colorScheme.background, tonalElevation = 0.dp) {
+                        NavItem("Sohbetler", AppIcons.Chats, screen == Screen.Home) { goTo(Screen.Home) }
+                        NavItem("Hafıza", AppIcons.Memory, screen == Screen.Memory) { goTo(Screen.Memory) }
+                        NavItem("Ayarlar", AppIcons.Settings, screen == Screen.Settings) { goTo(Screen.Settings) }
                     }
                 }
             }
@@ -105,18 +127,31 @@ class MainActivity : ComponentActivity() {
                 modifier = Modifier
                     .padding(padding)
                     .consumeWindowInsets(padding),
-                transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(120)) },
+                transitionSpec = {
+                    // Tabs trade places; a chat comes in from the side it goes back to
+                    val opening = targetState is Screen.Detail
+                    val closing = initialState is Screen.Detail
+                    if (opening || closing) {
+                        val way = if (opening) 1 else -1
+                        (fadeIn(tween(220)) + slideInHorizontally(tween(260)) { way * it / 8 }) togetherWith
+                            (fadeOut(tween(120)) + slideOutHorizontally(tween(260)) { -way * it / 8 })
+                    } else {
+                        fadeIn(tween(180)) togetherWith fadeOut(tween(120))
+                    }
+                },
                 label = "screen"
             ) { target ->
                 when (target) {
                     is Screen.Home -> HomeScreen(
-                        refreshTick = refreshTick.intValue,
+                        chats = chats,
+                        listState = chatListState,
+                        refreshTick = tick,
                         onOpenChat = { goTo(Screen.Detail(it)) },
                         onOpenSettings = { goTo(Screen.Settings) }
                     )
                     is Screen.Settings -> SettingsScreen(
                         secureStore = secureStore,
-                        refreshTick = refreshTick.intValue,
+                        refreshTick = tick,
                         onRequestRuntimePermissions = {
                             permissionLauncher.launch(PermissionsHelper.runtimePermissions)
                         },
@@ -136,17 +171,19 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun androidx.compose.foundation.layout.RowScope.NavItem(
-        label: String,
-        icon: androidx.compose.ui.graphics.vector.ImageVector,
-        selected: Boolean,
-        onClick: () -> Unit
-    ) {
+    private fun RowScope.NavItem(label: String, icon: ImageVector, selected: Boolean, onClick: () -> Unit) {
         NavigationBarItem(
             selected = selected,
             onClick = onClick,
             icon = { Icon(icon, contentDescription = null) },
-            label = { Text(label) }
+            label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            colors = NavigationBarItemDefaults.colors(
+                indicatorColor = MaterialTheme.colorScheme.primaryContainer,
+                selectedIconColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                selectedTextColor = MaterialTheme.colorScheme.onSurface,
+                unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         )
     }
 

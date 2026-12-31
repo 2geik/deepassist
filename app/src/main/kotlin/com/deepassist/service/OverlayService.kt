@@ -38,6 +38,17 @@ object OverlayService {
         SessionActivity.ensureVisible(context)
     }
 
+    /** The answer so far, growing in its own bubble until [finishAnswer] or [dropAnswer]. */
+    fun showAnswer(context: Context, text: String, first: Boolean) {
+        if (text.isBlank()) return
+        ChatSession.updateAssistant(text)
+        if (first) SessionActivity.ensureVisible(context)
+    }
+
+    fun finishAnswer() = ChatSession.finishAssistant()
+
+    fun dropAnswer() = ChatSession.dropAssistant()
+
     fun showStatus(context: Context, text: String) {
         if (text.isBlank()) return
         ChatSession.addStatus(text)
@@ -50,8 +61,9 @@ object OverlayService {
         SessionActivity.ensureVisible(context)
     }
 
-    fun hide(@Suppress("UNUSED_PARAMETER") context: Context) {
+    fun hide(context: Context) {
         SessionActivity.close()
+        SessionActivity.clearLaunchNotification(context)
     }
 
     /** Pre-seeds the overlay UI with messages from a resumed conversation. */

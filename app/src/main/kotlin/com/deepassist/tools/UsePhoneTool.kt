@@ -2,6 +2,7 @@ package com.deepassist.tools
 
 import android.os.PowerManager
 import android.util.Log
+import com.deepassist.agent.AgentOverlay
 import com.deepassist.agent.PanelControl
 import com.deepassist.agent.ScreenAgent
 import com.deepassist.agent.ShortcutStore
@@ -9,7 +10,6 @@ import com.deepassist.data.ToolProperty
 import com.deepassist.data.ToolResult
 import com.deepassist.llm.LlmClient
 import com.deepassist.service.AccessibilitySvc
-import com.deepassist.speech.Earcons
 import com.google.gson.JsonObject
 
 /**
@@ -29,12 +29,14 @@ class UsePhoneTool(private val llm: LlmClient) : Tool() {
         "goal" to ToolProperty(
             type = "string",
             description = "Yapılacak iş, kullanıcının söylediği ayrıntılarla tam bir cümle olarak. " +
+                "Kullanıcı ne kadar olacağını söylemediyse (\"yazıyı küçült\") miktar uydurma; bunu iş sırasında kendisi sorar. " +
                 "Ör. 'Ayarlardan yazı boyutunu en büyüğe getir', 'Getir uygulamasında son siparişimin durumuna bak'"
         )
     )
     override val required = listOf("goal")
-    override val thinkingPhrase = "Hallediyorum..."
-    override val timeoutMs = 240_000L
+    // Not "Hallediyorum" on its own: EMA slurs single words, half the takes were unintelligible
+    override val thinkingPhrase = "Tamam, hallediyorum."
+    override val timeoutMs = ScreenAgent.DEADLINE_MS + 20_000L
 
     override suspend fun execute(args: JsonObject): ToolResult {
         val goal = args.optString("goal")?.trim().orEmpty()
@@ -56,22 +58,27 @@ class UsePhoneTool(private val llm: LlmClient) : Tool() {
             "deepassist:agent"
         )
         runCatching { screenLock?.acquire(timeoutMs) }
-        PanelControl.stepAside()
+        // The panel shrinks into the overlay's pill at the side: the user's helper can see it is working
+        val overlay = AgentOverlay(service)
         val bargeIn = bargeIn?.invoke()
         try {
+            overlay.attach()
+            PanelControl.stepAside()
             bargeIn?.start(alreadySpeaking = thinkingPhrase)
             val agent = ScreenAgent(
                 context = context,
                 service = service,
                 llm = llm,
+                overlay = overlay,
                 say = { text ->
+                    overlay.tell(text)
                     if (bargeIn == null) say?.invoke(text) else bargeIn.speak(text) { say?.invoke(it) }
                 },
                 ask = { question ->
+                    overlay.tell(question)
                     if (bargeIn == null) askUser?.invoke(question) else bargeIn.paused { askUser?.invoke(question) }
                 },
-                heard = { bargeIn?.heard() },
-                tick = { playEarcon?.invoke(Earcons.Sound.TICK) }
+                heard = { bargeIn?.heard() }
             )
             val shortcuts = ShortcutStore.get(context)
             val known = shortcuts.match(goal)
@@ -86,6 +93,7 @@ class UsePhoneTool(private val llm: LlmClient) : Tool() {
             return spoken(outcome.success, outcome.spoken).copy(endsSession = outcome.success && outcome.playing)
         } finally {
             bargeIn?.stop()
+            overlay.detach()
             runCatching { if (screenLock?.isHeld == true) screenLock.release() }
             // The panel comes back with the spoken result and the follow-up question
             PanelControl.restore()

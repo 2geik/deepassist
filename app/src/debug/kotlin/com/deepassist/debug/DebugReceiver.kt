@@ -4,10 +4,23 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.util.Log
+import com.deepassist.agent.AgentOverlay
+import com.deepassist.agent.ScreenCapture
 import com.deepassist.agent.ScreenReader
+import com.deepassist.data.MemoryExtractor
+import com.deepassist.data.MemoryStore
+import com.deepassist.data.SecureStore
+import com.deepassist.llm.ChatApiClient
+import com.deepassist.llm.ChatProvider
+import com.deepassist.llm.LlmClient
 import com.deepassist.service.AccessibilitySvc
 import com.deepassist.service.AssistantForegroundService
+import com.deepassist.service.OverlayService
+import com.deepassist.service.VoiceActivity
 import com.deepassist.util.DiagLog
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /**
  * adb test hooks (debug builds only, DUMP-protected):
@@ -26,6 +39,17 @@ import com.deepassist.util.DiagLog
  *
  * use Android's recognizer / voice (the fallbacks) until the process restarts;
  * "auto" goes back to Meta STT / EMA.
+ *
+ *   adb shell am broadcast -p com.deepassist -a com.deepassist.DEBUG_UI --es state listening
+ *
+ * shows the session panel with made-up lines in that state (listening, thinking, speaking,
+ * start; "end" closes it), or with "agent" the overlay of the screen agent for 20 s, going
+ * through a few captions and one screenshot. No microphone, no request.
+ *
+ *   adb shell am broadcast -p com.deepassist -a com.deepassist.MERGE_MEMORY
+ *
+ * merges the interests in the memory now instead of after the next session;
+ * FORGET_MEMORY --es text "..." deletes the memories containing that text.
  */
 class DebugReceiver : BroadcastReceiver() {
 
@@ -56,6 +80,24 @@ class DebugReceiver : BroadcastReceiver() {
                 }
                 DiagLog.event("Debug", "${intent.action?.substringAfterLast('.')} $mode")
             }
+            ACTION_DEBUG_UI -> showSample(context.applicationContext, intent.getStringExtra("state").orEmpty())
+            ACTION_MERGE_MEMORY -> {
+                val store = SecureStore(context)
+                val llm = LlmClient(
+                    primary = ChatApiClient(ChatProvider.MUSE) { store.metaApiKey }, primaryKey = { store.metaApiKey },
+                    fallback = ChatApiClient(ChatProvider.DEEPSEEK) { store.deepseekApiKey }, fallbackKey = { store.deepseekApiKey }
+                )
+                MainScope().launch {
+                    val merged = runCatching { MemoryExtractor(context, llm).mergeInterests() }.getOrDefault(false)
+                    DiagLog.event("Debug", "memory merge done=$merged")
+                }
+            }
+            ACTION_FORGET_MEMORY -> {
+                val text = intent.getStringExtra("text")?.trim().orEmpty()
+                // Too short a text would match, and delete, half the memory
+                val count = if (text.length < 8) 0 else MemoryStore.get(context).removeMatching(text)
+                DiagLog.event("Debug", "memory forgot $count")
+            }
             ACTION_DUMP_SCREEN -> {
                 val service = AccessibilitySvc.instance
                 if (service == null) {
@@ -64,12 +106,77 @@ class DebugReceiver : BroadcastReceiver() {
                 }
                 val screen = ScreenReader.read(service)
                 Log.i("ScreenDump", "poor=${screen?.poor} caps=${AccessibilitySvc.hasScreenCapabilities()}")
-                screen?.describe()?.lines()?.forEach { Log.i("ScreenDump", it) }
+                screen?.elements?.forEach {
+                    Log.i("ScreenDump", "${it.line()} <${it.node.className} ${it.bounds.toShortString()} range=${it.node.rangeInfo != null}>")
+                }
+            }
+        }
+    }
+
+    private fun showSample(context: Context, state: String) {
+        if (state == "agent") {
+            showAgentSample()
+            return
+        }
+        val phase = when (state) {
+            "listening", "start" -> VoiceActivity.Phase.LISTENING
+            "thinking" -> VoiceActivity.Phase.THINKING
+            "speaking" -> VoiceActivity.Phase.SPEAKING
+            else -> {
+                AssistantForegroundService.sessionActive = false
+                VoiceActivity.set(VoiceActivity.Phase.IDLE)
+                OverlayService.hide(context)
+                return
+            }
+        }
+        AssistantForegroundService.sessionActive = true
+        OverlayService.newSession(context, "Dinliyorum...")
+        if (state != "start") {
+            OverlayService.seedHistory(
+                context,
+                listOf(true to "Yarın hava nasıl olacak?", false to "Yarın parçalı bulutlu, en yüksek on dört derece. Yağmur beklenmiyor.")
+            )
+            OverlayService.showUserMessage(context, "Peki akşam dışarı çıkarken mont almalı mıyım?")
+        }
+        when (state) {
+            "thinking" -> OverlayService.showStatus(context, "Hava durumuna bakıyorum...")
+            "speaking" -> OverlayService.showMessage(context, "Al derim. Akşam sıcaklık altı dereceye iniyor ve hafif rüzgâr var, ince bir mont yeter.")
+        }
+        VoiceActivity.set(phase)
+        if (state == "listening" || state == "start") MainScope().launch {
+            repeat(150) {
+                VoiceActivity.reportPeak((0..9000).random())
+                delay(80)
+            }
+        }
+    }
+
+    private fun showAgentSample() {
+        val service = AccessibilitySvc.instance ?: return
+        MainScope().launch {
+            val overlay = AgentOverlay(service)
+            try {
+                overlay.attach()
+                VoiceActivity.set(VoiceActivity.Phase.THINKING)
+                delay(6_000)
+                overlay.tell("“Ekran ve parlaklık” öğesine dokunuyorum")
+                overlay.tap(android.graphics.Rect(40, 500, 680, 620))
+                delay(6_000)
+                overlay.unseen { ScreenCapture.take(service) }
+                VoiceActivity.set(VoiceActivity.Phase.LISTENING)
+                overlay.tell("Yazı boyutunu bir kademe büyüttüm. Böyle iyi mi, biraz daha büyüteyim mi?")
+                delay(7_000)
+            } finally {
+                VoiceActivity.set(VoiceActivity.Phase.IDLE)
+                overlay.detach()
             }
         }
     }
 
     companion object {
+        const val ACTION_MERGE_MEMORY = "com.deepassist.MERGE_MEMORY"
+        const val ACTION_FORGET_MEMORY = "com.deepassist.FORGET_MEMORY"
+        const val ACTION_DEBUG_UI = "com.deepassist.DEBUG_UI"
         const val ACTION_DUMP_SCREEN = "com.deepassist.DUMP_SCREEN"
         const val ACTION_DEBUG_STT = "com.deepassist.DEBUG_STT"
         const val ACTION_DEBUG_TTS = "com.deepassist.DEBUG_TTS"

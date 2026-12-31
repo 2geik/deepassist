@@ -29,6 +29,7 @@ object Recipes {
                 "Dokun \"" + firstPart(Regex("\"([^\"]*)\"").find(body)?.groupValues?.get(1).orEmpty()) + "\""
             body.startsWith("Yaz ") && body.endsWith("yazıldı") -> "Yazı alanına istenen metni yaz"
             body.startsWith("Kaydır ") && body.endsWith("kaydırıldı") -> body.substringBefore(" →")
+            body.startsWith("Çubuk ") && body.contains("oynatıldı") -> "Kaydırıcıyı slide ile istenen değere getir"
             body.startsWith("Klavyeden onayla") && body.endsWith("yapıldı") -> "Klavyeden onayla"
             body.startsWith("Geri") && body.endsWith("yapıldı") -> "Geri"
             body.startsWith("Onaylanan ") && body.endsWith("dokunuldu") -> "Onay alıp gönder/öde düğmesine dokun"

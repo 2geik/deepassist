@@ -26,7 +26,9 @@ data class ChatSummary(
     val title: String,
     val createdAt: Long,
     val updatedAt: Long,
-    val messageCount: Int
+    val messageCount: Int,
+    /** The first answer, shortened: the last one is often just a goodbye. */
+    val answer: String = ""
 )
 
 class ChatHistoryStore private constructor(private val dir: File) {
@@ -63,7 +65,11 @@ class ChatHistoryStore private constructor(private val dir: File) {
                 val updatedAt = obj.get("updatedAt")?.asLong ?: 0L
                 val messages = obj.getAsJsonArray("messages")
                 val messageCount = messages?.size() ?: 0
-                ChatSummary(id, title, createdAt, updatedAt, messageCount)
+                val answer = messages?.map { it.asJsonObject }
+                    ?.firstOrNull { it.get("role")?.asString == "assistant" }
+                    ?.get("text")?.asString.orEmpty()
+                    .take(ANSWER_CHARS).replace(WHITESPACE, " ").trim()
+                ChatSummary(id, title, createdAt, updatedAt, messageCount, answer)
             }.getOrNull()
 
             if (result != null) {
@@ -159,6 +165,9 @@ class ChatHistoryStore private constructor(private val dir: File) {
     }
 
     companion object {
+        private const val ANSWER_CHARS = 160
+        private val WHITESPACE = Regex("\\s+")
+
         @Volatile
         private var instance: ChatHistoryStore? = null
 

@@ -49,10 +49,11 @@ class BrightnessTool : Tool() {
             )
         }
         val cr = context.contentResolver
-        val mode = args.optString("mode")
+        val level = args.optInt("level")
+        // A level is always manual; the model may well send both
+        val mode = args.optString("mode").takeUnless { level != null && it.equals("manual", ignoreCase = true) }
 
         if (mode == null) {
-            val level = args.optInt("level")
             if (level != null) {
                 val value = level.coerceIn(1, 100) * 255 / 100
                 try {

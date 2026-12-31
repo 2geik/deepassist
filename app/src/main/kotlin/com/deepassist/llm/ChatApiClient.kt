@@ -21,12 +21,15 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
@@ -46,6 +49,9 @@ class AccumulatingToolCall(val index: Int) {
 /** A chat API call that got an HTTP error back (the body is logged, never shown). */
 class ChatHttpException(val provider: String, val code: Int) : IOException("$provider HTTP $code")
 
+/** The model used up its tokens thinking and never got to the answer; the service itself is fine. */
+class AnswerCutOffException(provider: String) : IOException("$provider ran out of tokens while thinking")
+
 /** A language model service the assistant can talk to. */
 interface ChatBackend {
     /** Short name for logs: "muse", "deepseek". */
@@ -53,18 +59,18 @@ interface ChatBackend {
 
     fun streamChat(messages: List<Message>, tools: List<ToolDefinition>): Flow<StreamEvent>
 
-    /** Non-streaming completion used for tool-result follow-ups; null on any failure. */
+    /** Non-streaming completion for background work; null on any failure. */
     suspend fun complete(messages: List<Message>, tools: List<ToolDefinition>): Message?
 
-    suspend fun describeImage(system: String, question: String, jpeg: ByteArray, maxTokens: Int = 700): Result<String>
+    suspend fun describeImage(system: String, question: String, jpeg: ByteArray, maxTokens: Int = 4_000): Result<String>
 
-    suspend fun completeJson(system: String, user: String, jpeg: ByteArray? = null, maxTokens: Int = 500): Result<String>
+    suspend fun completeJson(system: String, user: String, jpeg: ByteArray? = null, maxTokens: Int = 8_000): Result<String>
 }
 
 /**
- * One OpenAI-compatible chat completions service. [chatExtras] and [rawExtras] add the
- * service's own request fields (thinking / reasoning settings) to conversation turns and
- * to the one-shot image and JSON calls.
+ * One OpenAI-compatible chat completions service. [chatExtras], [imageExtras] and
+ * [agentExtras] add the service's own request fields (thinking / reasoning settings) to
+ * conversation turns, to image questions and to the screen agent's steps.
  */
 class ChatProvider(
     /** Short name for logs: "muse", "deepseek". */
@@ -74,7 +80,8 @@ class ChatProvider(
     /** The paid account behind it, told to [CreditWatch] when it runs out of credit. */
     val account: CreditWatch.Account,
     val chatExtras: (List<Message>) -> Map<String, Any> = { emptyMap() },
-    val rawExtras: Map<String, Any> = emptyMap()
+    val imageExtras: Map<String, Any> = emptyMap(),
+    val agentExtras: Map<String, Any> = emptyMap()
 ) {
     companion object {
         /** Meta Muse Ember 1.1 on the Meta Model API (same key as Meta STT). */
@@ -83,9 +90,12 @@ class ChatProvider(
             account = CreditWatch.Account.META,
             endpoint = "https://api.meta.ai/v1/chat/completions",
             model = "muse-ember-1.1",
-            // Low reasoning keeps a voice turn fast; one-shot calls need none
-            chatExtras = { mapOf("reasoning_effort" to "low") },
-            rawExtras = mapOf("reasoning_effort" to "minimal")
+            // Measured 2026-12-26: "high" starts answering in 2-7 s, an image takes about 3 s;
+            // an "xhigh" agent step takes 1-2 s on an easy screen, up to 15 s on a hard one.
+            // Reasoning counts towards max_tokens: too small a limit gives an empty answer
+            chatExtras = { mapOf("reasoning_effort" to "high") },
+            imageExtras = mapOf("reasoning_effort" to "high"),
+            agentExtras = mapOf("reasoning_effort" to "xhigh")
         )
 
         val DEEPSEEK = ChatProvider(
@@ -101,7 +111,8 @@ class ChatProvider(
                 }
                 if (foreignToolCall) mapOf("thinking" to mapOf("type" to "disabled")) else emptyMap()
             },
-            rawExtras = mapOf("thinking" to mapOf("type" to "disabled"))
+            imageExtras = mapOf("thinking" to mapOf("type" to "disabled")),
+            agentExtras = mapOf("thinking" to mapOf("type" to "disabled"))
         )
     }
 }
@@ -255,35 +266,34 @@ class ChatApiClient(val provider: ChatProvider, private val apiKeyProvider: () -
         .catch { e -> emit(StreamEvent(error = "Bağlantı hatası: ${e.message}")) }
         .flowOn(Dispatchers.IO)
 
-    /** Non-streaming completion used for tool-result follow-ups. */
+    /** Non-streaming completion for background work. */
     override suspend fun complete(messages: List<Message>, tools: List<ToolDefinition>): Message? =
         withContext(Dispatchers.IO) {
             val apiKey = apiKeyProvider()
             if (apiKey.isBlank()) return@withContext null
             try {
                 val request = buildRequest(apiKey, messages, tools, stream = false)
-                client.newCall(request).execute().use { resp ->
+                client.newCall(request).executeCancellable { resp ->
                     if (!resp.isSuccessful) {
                         val detail = runCatching { resp.body?.string()?.take(300) }.getOrNull()
                         Log.w(TAG, "${provider.name} complete HTTP ${resp.code}: $detail")
                         httpFailed(resp.code, detail)
-                        return@withContext null
+                        return@executeCancellable null
                     }
-                    val body = resp.body?.string() ?: return@withContext null
+                    val body = resp.body?.string() ?: return@executeCancellable null
                     val parsed = gson.fromJson(body, CompletionResponse::class.java)
                     parsed.choices?.firstOrNull()?.message
                 }
             } catch (e: Exception) {
-                if (e is kotlinx.coroutines.CancellationException) throw e
+                ensureActive() // a cancelled call ends in an IOException
                 Log.w(TAG, "${provider.name} complete failed: ${e.javaClass.simpleName} ${e.message}")
                 null
             }
         }
 
     /**
-     * One image plus a question, answered without thinking (about 2 s for a
-     * 1280 px JPEG). The image travels inline in this request only and never
-     * enters the conversation history.
+     * One image plus a question (about 3 s for a 1280 px JPEG). The image travels
+     * inline in this request only and never enters the conversation history.
      */
     override suspend fun describeImage(
         system: String,
@@ -294,12 +304,13 @@ class ChatApiClient(val provider: ChatProvider, private val apiKeyProvider: () -
         system = system,
         userContent = listOf(textPart(question), imagePart(jpeg)),
         maxTokens = maxTokens,
+        extras = provider.imageExtras,
         json = false
     )
 
     /**
-     * A JSON-only answer (response_format json_object, no thinking) — the screen
-     * agent's one-action-per-step calls. [jpeg] adds a screenshot when needed.
+     * A JSON-only answer (response_format json_object) — the screen agent's
+     * one-action-per-step calls. [jpeg] adds a screenshot when needed.
      */
     override suspend fun completeJson(
         system: String,
@@ -310,6 +321,7 @@ class ChatApiClient(val provider: ChatProvider, private val apiKeyProvider: () -
         system = system,
         userContent = listOfNotNull(textPart(user), jpeg?.let { imagePart(it) }),
         maxTokens = maxTokens,
+        extras = provider.agentExtras,
         json = true
     )
 
@@ -317,6 +329,7 @@ class ChatApiClient(val provider: ChatProvider, private val apiKeyProvider: () -
         system: String,
         userContent: List<Map<String, Any>>,
         maxTokens: Int,
+        extras: Map<String, Any>,
         json: Boolean
     ): Result<String> = withContext(Dispatchers.IO) {
         val apiKey = apiKeyProvider()
@@ -331,7 +344,7 @@ class ChatApiClient(val provider: ChatProvider, private val apiKeyProvider: () -
             "temperature" to 0.3,
             "max_tokens" to maxTokens
         )
-        payload.putAll(provider.rawExtras)
+        payload.putAll(extras)
         if (json) payload["response_format"] = mapOf("type" to "json_object")
         val request = Request.Builder()
             .url(provider.endpoint)
@@ -339,24 +352,48 @@ class ChatApiClient(val provider: ChatProvider, private val apiKeyProvider: () -
             .post(gson.toJson(payload).toRequestBody(jsonMediaType))
             .build()
         try {
-            client.newCall(request).execute().use { resp ->
+            client.newCall(request).executeCancellable { resp ->
                 val body = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
                     Log.w(TAG, "${provider.name} rawCompletion HTTP ${resp.code}: ${body.take(300)}")
                     httpFailed(resp.code, body.take(300))
-                    return@withContext Result.failure(ChatHttpException(provider.name, resp.code))
+                    return@executeCancellable Result.failure(ChatHttpException(provider.name, resp.code))
                 }
-                val content = JsonParser.parseString(body).asJsonObject
+                val choice = JsonParser.parseString(body).asJsonObject
                     .getAsJsonArray("choices")?.firstOrNull()?.asJsonObject
-                    ?.getAsJsonObject("message")?.get("content")
+                val content = choice?.getAsJsonObject("message")?.get("content")
                     ?.takeUnless { it.isJsonNull }?.asString
-                if (content.isNullOrBlank()) Result.failure(IOException("empty answer"))
-                else Result.success(content.trim())
+                val cutOff = choice?.get("finish_reason")?.takeUnless { it.isJsonNull }?.asString == "length"
+                when {
+                    !content.isNullOrBlank() -> Result.success(content.trim())
+                    cutOff -> Result.failure(AnswerCutOffException(provider.name))
+                    else -> Result.failure(IOException("empty answer"))
+                }
             }
         } catch (e: Exception) {
-            if (e is kotlinx.coroutines.CancellationException) throw e
+            ensureActive() // a cancelled call ends in an IOException
             Log.w(TAG, "${provider.name} rawCompletion failed: ${e.javaClass.simpleName} ${e.message}")
             Result.failure(e)
+        }
+    }
+
+    /**
+     * Runs the call and hands its response to [read]. Cancelling the coroutine cancels the
+     * HTTP call too: a step that thinks for 15 s must not outlive the session it belongs to.
+     */
+    private suspend fun <T> Call.executeCancellable(read: (Response) -> T): T = coroutineScope {
+        val call = this@executeCancellable
+        val canceller = launch {
+            try {
+                awaitCancellation()
+            } finally {
+                call.cancel()
+            }
+        }
+        try {
+            call.execute().use(read)
+        } finally {
+            canceller.cancel()
         }
     }
 

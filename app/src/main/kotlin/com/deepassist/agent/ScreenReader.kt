@@ -2,7 +2,9 @@ package com.deepassist.agent
 
 import android.accessibilityservice.AccessibilityService
 import android.graphics.Rect
+import android.os.Build
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction
 import android.view.accessibility.AccessibilityWindowInfo
 
 /**
@@ -36,13 +38,16 @@ object ScreenReader {
         val password: Boolean,
         val bounds: Rect,
         val viewId: String?,
-        val node: AccessibilityNodeInfo
+        val node: AccessibilityNodeInfo,
+        /** A setting bar; [value] is then its position ("%40"), or null when the app doesn't tell. */
+        val slider: Boolean = false
     ) {
-        val actionable: Boolean get() = clickable || editable || scrollable || checkable
+        val actionable: Boolean get() = clickable || editable || scrollable || checkable || slider
 
         fun line(): String = buildString {
             append("[").append(id).append("] ").append(role)
             if (label.isNotBlank()) append(" \"").append(label).append('"')
+            if (slider && value != null) append(" konum=").append(value)
             if (editable) append(" değer=\"").append(if (password) "••••" else value.orEmpty().take(80)).append('"')
             val flags = buildList {
                 if (checkable) add(if (checked) "açık" else "kapalı")
@@ -50,7 +55,8 @@ object ScreenReader {
                 if (focused && editable) add("odakta")
                 if (password) add("şifre alanı")
                 if (scrollable) add("kaydırılabilir")
-                if (clickable && !editable && role != "Buton") add("dokunulabilir")
+                if (slider) add(if (value != null) "slide ile oynatılır" else "slide ile oynatılır, konumu ekran görüntüsünde")
+                if (clickable && !editable && !slider && role != "Buton") add("dokunulabilir")
             }
             if (flags.isNotEmpty()) append(" (").append(flags.joinToString(", ")).append(")")
         }
@@ -68,7 +74,15 @@ object ScreenReader {
         val poor: Boolean
             get() = elements.count { it.label.isNotBlank() } < 3 || (webContent && elements.count { it.actionable } < 4)
 
+        /** A bar whose position only the picture shows. */
+        val hiddenSlider: Boolean get() = elements.any { it.slider && it.value == null }
+
         fun find(id: Int): Element? = elements.firstOrNull { it.id == id }
+
+        /** [old] from an earlier reading, as it is now. */
+        fun again(old: Element): Element? =
+            old.viewId?.let { id -> elements.singleOrNull { it.viewId == id } }
+                ?: elements.firstOrNull { it.slider == old.slider && Rect.intersects(it.bounds, old.bounds) }
 
         fun describe(): String = buildString {
             append("Uygulama: ").append(appName)
@@ -90,6 +104,9 @@ object ScreenReader {
     }
 
     fun read(service: AccessibilityService): Screen? {
+        // Android keeps what it read before until the app reports a change. Home-made views don't:
+        // the text size bar still said %145 after it was moved to %90, and the agent moved it again
+        if (Build.VERSION.SDK_INT >= 33) runCatching { service.clearCache() }
         val own = service.packageName
         val screenHeight = service.resources.displayMetrics.heightPixels
         var keyboard = false
@@ -113,7 +130,7 @@ object ScreenReader {
         val root = best?.root ?: service.rootInActiveWindow?.takeIf { it.packageName?.toString() != own } ?: return null
         val pkg = root.packageName?.toString().orEmpty()
 
-        val builder = Builder()
+        val builder = Builder(service.resources.displayMetrics.widthPixels, AgentSafety.isSettingsApp(pkg))
         builder.visit(root, depth = 0, mergedIntoParent = false)
         return Screen(
             packageName = pkg,
@@ -125,7 +142,7 @@ object ScreenReader {
         )
     }
 
-    private class Builder {
+    private class Builder(private val screenWidth: Int, private val inSettings: Boolean) {
         val elements = mutableListOf<Element>()
         var truncated = false
         var web = false
@@ -138,6 +155,7 @@ object ScreenReader {
             }
             if (!node.isVisibleToUser) return
             val cls = node.className?.toString().orEmpty()
+            if (Build.VERSION.SDK_INT < 33 && cls.contains("SeekBar")) runCatching { node.refresh() }
             if (cls.contains("WebView")) web = true
             val text = node.text?.toString()?.trim().orEmpty()
             val desc = node.contentDescription?.toString()?.trim().orEmpty()
@@ -146,7 +164,12 @@ object ScreenReader {
                 node.isScrollable || node.isCheckable
 
             var childrenMerged = mergedIntoParent
-            if (actionable) {
+            val bar = sliderLabel(node, cls, text, desc)
+            if (bar != null) {
+                val position = node.rangeInfo?.let { Sliders.percentOf(it.current, it.min, it.max) }
+                add(node, cls, bar.take(90), value = position?.let { "%$it" }, forcedRole = "Kaydırıcı", slider = true)
+                childrenMerged = true
+            } else if (actionable) {
                 var label = when {
                     node.isEditable -> listOf(desc, hint).firstOrNull { it.isNotBlank() }.orEmpty()
                     else -> listOf(desc, text).filter { it.isNotBlank() }.distinct().joinToString(" – ")
@@ -166,7 +189,20 @@ object ScreenReader {
             }
         }
 
-        private fun add(node: AccessibilityNodeInfo, cls: String, label: String, value: String?, forcedRole: String? = null) {
+        /** The label when [node] is a setting bar (may be blank: the title is a line of its own), else null. */
+        private fun sliderLabel(node: AccessibilityNodeInfo, cls: String, text: String, desc: String): String? {
+            val state = if (Build.VERSION.SDK_INT >= 30) node.stateDescription?.toString()?.trim().orEmpty() else ""
+            val label = listOf(desc, text, state).filter { it.isNotBlank() }.distinct().joinToString(" – ")
+            if (cls.contains("SeekBar") || AccessibilityAction.ACTION_SET_PROGRESS in node.actionList) return label
+            if (web || node.isClickable || node.isEditable || node.isScrollable || node.childCount > 0) return null
+            val b = Rect().also { node.getBoundsInScreen(it) }
+            return label.takeIf { Sliders.looksLikeOne(cls, it, b.width(), b.height(), screenWidth, inSettings) }
+        }
+
+        private fun add(
+            node: AccessibilityNodeInfo, cls: String, label: String, value: String?,
+            forcedRole: String? = null, slider: Boolean = false
+        ) {
             if (elements.size >= MAX_ELEMENTS) {
                 truncated = true
                 return
@@ -188,7 +224,8 @@ object ScreenReader {
                 password = node.isPassword,
                 bounds = bounds,
                 viewId = node.viewIdResourceName,
-                node = node
+                node = node,
+                slider = slider
             )
         }
 

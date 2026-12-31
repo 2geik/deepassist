@@ -119,20 +119,26 @@ class EmaTts(private val context: Context, cacheDir: File? = null) {
      * NOT_TURKISH for text EMA can't read, STOPPED when [stop] cut it.
      */
     suspend fun speak(text: String, cache: Boolean = false, onFirstAudio: () -> Unit = {}): Outcome =
+        speak(SpeechText.of(text), if (cache) text else null, onFirstAudio)
+
+    /**
+     * Speaks [source] while it may still be growing: starts with what is there, then takes in
+     * whatever has arrived since. [phrase] is the fixed phrase to keep the audio of, if it is one.
+     */
+    suspend fun speak(source: SpeechText, phrase: String? = null, onFirstAudio: () -> Unit = {}): Outcome =
         speaking.withLock {
-            withContext(Dispatchers.IO) { speakLocked(text, cache, onFirstAudio) }
+            withContext(Dispatchers.IO) { speakLocked(source, phrase, onFirstAudio) }
         }
 
-    private suspend fun speakLocked(text: String, cache: Boolean, onFirstAudio: () -> Unit): Outcome {
-        if (text.isBlank()) return Outcome.PLAYED
+    private suspend fun speakLocked(source: SpeechText, phrase: String?, onFirstAudio: () -> Unit): Outcome {
         stopRequested = false
-        if (cache) phraseCache?.get(text)?.let { pcm ->
+        val opening = source.next(0)
+        if (opening.isNullOrBlank()) return Outcome.PLAYED
+        if (phrase != null) phraseCache?.get(phrase)?.let { pcm ->
             var given = false
             return play({ if (given) null else pcm.also { given = true } }, onFirstAudio, null)
         }
-        if (!EmaText.isTurkish(text)) return Outcome.NOT_TURKISH
-        val pieces = EmaText.pieces(text)
-        if (pieces.isEmpty()) return Outcome.PLAYED
+        if (!EmaText.isTurkish(opening)) return Outcome.NOT_TURKISH
 
         warmUp()
         val s = sessions ?: withTimeoutOrNull(LOAD_WAIT_MS) {
@@ -146,7 +152,7 @@ class EmaTts(private val context: Context, cacheDir: File? = null) {
         if (stopRequested) return Outcome.STOPPED
 
         val start = SystemClock.elapsedRealtime()
-        val record = if (cache && phraseCache != null) ByteArrayOutputStream() else null
+        val record = if (phrase != null && phraseCache != null) ByteArrayOutputStream() else null
         var failure: Throwable? = null
         val windows = Channel<ByteArray>(Channel.UNLIMITED)
         currentWindows = windows
@@ -155,13 +161,25 @@ class EmaTts(private val context: Context, cacheDir: File? = null) {
             // Producer: windows of audio as fast as the CPU makes them
             val producer = launch(Dispatchers.Default) {
                 try {
-                    for ((index, piece) in pieces.withIndex()) {
-                        if (stopRequested) break
-                        synthesize(s, piece, index) { pcm ->
-                            if (!stopRequested) windows.trySend(pcm)
-                            !stopRequested
+                    fun silence(seconds: Float) {
+                        if (seconds > 0 && !stopRequested) windows.trySend(ByteArray((seconds * SAMPLE_RATE).roundToInt() * 2))
+                    }
+                    var read = 0
+                    var index = 0
+                    while (!stopRequested) {
+                        // All that arrived while the last stretch was made: fuller pieces sound better
+                        val text = source.next(read) ?: break
+                        read += text.length
+                        val pieces = EmaText.pieces(text, opening = index == 0)
+                        if (index > 0 && pieces.isNotEmpty()) silence(EmaText.SENTENCE_PAUSE)
+                        for (piece in pieces) {
+                            if (stopRequested) break
+                            synthesize(s, piece, index++) { pcm ->
+                                if (!stopRequested) windows.trySend(pcm)
+                                !stopRequested
+                            }
+                            silence(piece.pause)
                         }
-                        if (piece.pause > 0 && !stopRequested) windows.trySend(ByteArray((piece.pause * SAMPLE_RATE).roundToInt() * 2))
                     }
                 } catch (e: CancellationException) {
                     throw e
@@ -188,7 +206,7 @@ class EmaTts(private val context: Context, cacheDir: File? = null) {
             producer.cancel()
             if (currentWindows === windows) currentWindows = null
             failure?.let { DiagLog.event("Speech", "EMA failed ${DiagLog.describe(it)}") }
-            if (outcome == Outcome.PLAYED && record != null && failure == null) phraseCache?.put(text, record.toByteArray())
+            if (outcome == Outcome.PLAYED && record != null && phrase != null && failure == null) phraseCache?.put(phrase, record.toByteArray())
             outcome
         }
     }

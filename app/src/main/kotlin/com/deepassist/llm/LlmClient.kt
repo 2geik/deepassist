@@ -45,7 +45,12 @@ class LlmClient(
         DiagLog.event("LLM", "${primary.name} failed ($why), ${fallback.name} for ${holdMs / 60_000} min")
     }
 
-    fun streamChat(messages: List<Message>, tools: List<ToolDefinition>): Flow<StreamEvent> = flow {
+    /** [firstEventTimeoutMs]: how long the primary may think before its first word or tool call. */
+    fun streamChat(
+        messages: List<Message>,
+        tools: List<ToolDefinition>,
+        firstEventTimeoutMs: Long = this.firstEventTimeoutMs
+    ): Flow<StreamEvent> = flow {
         if (!primaryUsable()) {
             emitAll(fallback.streamChat(messages, tools))
             return@flow
@@ -91,7 +96,11 @@ class LlmClient(
         }
     }
 
-    /** Non-streaming completion used for tool-result follow-ups. */
+    /** The answer to tool results: streamed too, with more time to think about what the tools found. */
+    fun streamFollowUp(messages: List<Message>, tools: List<ToolDefinition>): Flow<StreamEvent> =
+        streamChat(messages, tools, completeTimeoutMs)
+
+    /** Non-streaming completion for background work (memory). */
     suspend fun complete(messages: List<Message>, tools: List<ToolDefinition>): Message? {
         if (primaryUsable()) {
             val reply = withTimeoutOrNull(completeTimeoutMs) { primary.complete(messages, tools) }
@@ -105,14 +114,14 @@ class LlmClient(
         system: String,
         question: String,
         jpeg: ByteArray,
-        maxTokens: Int = 700
+        maxTokens: Int = 4_000
     ): Result<String> = withFallback { it.describeImage(system, question, jpeg, maxTokens) }
 
     suspend fun completeJson(
         system: String,
         user: String,
         jpeg: ByteArray? = null,
-        maxTokens: Int = 500
+        maxTokens: Int = 8_000
     ): Result<String> = withFallback { it.completeJson(system, user, jpeg, maxTokens) }
 
     private suspend fun withFallback(call: suspend (ChatBackend) -> Result<String>): Result<String> {
@@ -121,15 +130,18 @@ class LlmClient(
             val result = withTimeoutOrNull(completeTimeoutMs) { call(primary) }
             if (result != null && result.isSuccess) return result
             primaryError = result?.exceptionOrNull()
-            primaryFailed(primaryError?.javaClass?.simpleName ?: "timeout")
+            // One question it thought about for too long: the fallback answers this one only
+            if (primaryError is AnswerCutOffException) DiagLog.event("LLM", "${primary.name} thought too long, ${fallback.name} for this step")
+            else primaryFailed(primaryError?.javaClass?.simpleName ?: "timeout")
         }
         if (fallbackUsable()) return call(fallback)
         return Result.failure(primaryError ?: IllegalStateException("no language model key"))
     }
 
     companion object {
-        /** Muse answers in about 1.5 s; well past that it is stuck, not thinking. */
+        /** Muse thinks for up to 7 s before its first word; well past that it is stuck. */
         const val FIRST_EVENT_TIMEOUT_MS = 15_000L
+        /** Leaves room for a full 8,000-token agent step (about 25 s). */
         const val COMPLETE_TIMEOUT_MS = 30_000L
         const val HOLD_MS = 10 * 60_000L
     }
