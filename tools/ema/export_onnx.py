@@ -51,7 +51,7 @@ class Decode(nn.Module):
 
 
 # A real piece, prepared exactly as the engine does
-text = tts._frontend("Kıl keçisi, maki, funda, çalı ve otlardan iyi yararlanan, kanaatkâr bir ırktır.")
+text = tts._frontend("Zeytin ağacı, kireçli, taşlı ve kurak topraklarda iyi yetişen, kanaatkâr bir bitkidir.")
 piece = eng.piece(text, 0.0, 7)
 eng.plan([piece], 1.0)
 eng.think([piece])

@@ -30,7 +30,7 @@ class UsePhoneTool(private val llm: LlmClient) : Tool() {
             type = "string",
             description = "Yapılacak iş, kullanıcının söylediği ayrıntılarla tam bir cümle olarak. " +
                 "Kullanıcı ne kadar olacağını söylemediyse (\"yazıyı küçült\") miktar uydurma; bunu iş sırasında kendisi sorar. " +
-                "Ör. 'Ayarlardan yazı boyutunu en büyüğe getir', 'Getir uygulamasında son siparişimin durumuna bak'"
+                "Ör. 'Ayarlardan yazı boyutunu en büyüğe getir', 'Alışveriş uygulamasında son siparişimin durumuna bak'"
         )
     )
     override val required = listOf("goal")

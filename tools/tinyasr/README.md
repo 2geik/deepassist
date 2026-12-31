@@ -36,7 +36,7 @@ on-device voice. Here the app decides when to decode, and each decode is one ful
   detector runs; a pause of 0.24 s decodes what was said; drafts for the screen take at most a quarter
   of the time; while the assistant speaks, only the last seconds are decoded, on the slow cores.
 - `speech/TurnEnd.kt`: how long a silence ends the request. The Turkish model has no end-of-turn
-  head, so this goes by the end mark and the last word: 1 s after "Saat kaç?", 2.5 s after "Ömer'e".
+  head, so this goes by the end mark and the last word: 1 s after "Saat kaç?", 2.5 s after "Murat'a".
 - `speech/ExpectedWords.kt`: app names and the people called most, which the search leans towards.
 - `speech/TinyAsr.kt`: loading, threads, and giving the memory back 5 minutes after a session.
 

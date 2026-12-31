@@ -24,7 +24,7 @@ object ExpectedWords {
     /** [callers]: a contact name per call, newest first. */
     internal fun pick(callers: List<String>): List<String> {
         val byCalls = callers.groupingBy { it.trim() }.eachCount().entries.sortedByDescending { it.value }.map { it.key }
-        // Word by word: "Sevinç" must also be expected when the contact is "Sevinç Kaya"
+        // Word by word: "Zeynep" must also be expected when the contact is "Zeynep Kaya"
         val names = byCalls.flatMap { name -> name.split(' ', '-', '.', '(', ')').filter { it.length >= 3 && it.all(Char::isLetter) } }
         return (APPS + names).distinct().take(MAX)
     }

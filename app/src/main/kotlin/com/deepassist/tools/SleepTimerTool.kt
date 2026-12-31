@@ -13,7 +13,7 @@ class SleepTimerTool : Tool() {
 
     override val name = "sleep_timer"
     override val description =
-        "Uyku zamanlayıcısı: belirtilen süre sonra çalan müziğin, videonun veya radyo tiyatrosunun sesini " +
+        "Uyku zamanlayıcısı: belirtilen süre sonra çalan müziğin, videonun veya sesli kitabın sesini " +
             "yavaşça kısıp durdurur. Kurma (set), iptal (cancel) ve kalan süreyi sorma (status)."
     override val parameters = mapOf(
         "action" to ToolProperty(

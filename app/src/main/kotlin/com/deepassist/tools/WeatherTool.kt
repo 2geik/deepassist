@@ -145,7 +145,7 @@ class WeatherTool : Tool() {
 
     /**
      * Reverse-geocode device coordinates to a human-readable neighborhood/district
-     * name so the assistant can name the actual locality (e.g. "Kağıthane") instead
+     * name so the assistant can name the actual locality (e.g. "Çankaya") instead
      * of the whole city. Falls back to sub-locality → locality → sub-admin area.
      */
     private fun reverseGeocode(lat: Double, lng: Double): String? {

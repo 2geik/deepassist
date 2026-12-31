@@ -158,7 +158,7 @@ class MessageListenerService : NotificationListenerService() {
         @Volatile
         var instance: MessageListenerService? = null
 
-        /** "Bozuklar (3 mesaj)" → "Bozuklar", so a chat keeps one stable title. */
+        /** "Aile (3 mesaj)" → "Aile", so a chat keeps one stable title. */
         private fun cleanTitle(title: String): String =
             title.replace(directionMarks, "").replace(unreadCount, "").trim()
 

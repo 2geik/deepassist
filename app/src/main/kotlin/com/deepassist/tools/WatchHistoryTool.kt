@@ -12,7 +12,7 @@ class WatchHistoryTool : Tool() {
     override val name = "watch_history"
     override val description =
         "Daha önce YouTube'da açılan videoların ve YouTube Music'te çalınan müziklerin geçmişini getirir. " +
-            "'Bunu izlemiş miydim', 'dün ne izledim', 'en son hangi radyo tiyatrosunu dinledim' gibi sorular için."
+            "'Bunu izlemiş miydim', 'dün ne izledim', 'en son hangi belgeseli açtım' gibi sorular için."
     override val parameters = mapOf(
         "query" to ToolProperty(
             type = "string",

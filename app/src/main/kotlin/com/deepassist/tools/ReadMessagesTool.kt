@@ -25,7 +25,7 @@ class ReadMessagesTool : Tool() {
     override val description =
         "Gelen mesajları okur: WhatsApp (ve diğer mesajlaşma uygulamaları) ile SMS birlikte, kişi ve gruba göre toplanmış. " +
             "Varsayılan olarak sadece kişisel mesajları verir; banka, operatör ve reklam mesajlarını sayı olarak özetler. " +
-            "'Mesajlarımı oku', 'yeni mesaj var mı', 'Sevinç ne yazmış', 'grubundan gelen mesajları oku' için kullan."
+            "'Mesajlarımı oku', 'yeni mesaj var mı', 'Ayşe ne yazmış', 'grubundan gelen mesajları oku' için kullan."
     override val parameters = mapOf(
         "source" to ToolProperty(
             type = "string",
@@ -34,7 +34,7 @@ class ReadMessagesTool : Tool() {
         ),
         "contact" to ToolProperty(
             type = "string",
-            description = "İSTEĞE BAĞLI. Kişi, grup veya kurum adı (ör. Sevinç, Bozuklar, DenizBank)"
+            description = "İSTEĞE BAĞLI. Kişi, grup veya kurum adı (ör. Ayşe, Aile, banka adı)"
         ),
         "hours" to ToolProperty(
             type = "integer",

@@ -31,7 +31,7 @@ class VerificationCodeTool : Tool() {
     override val parameters = mapOf(
         "from" to ToolProperty(
             type = "string",
-            description = "İSTEĞE BAĞLI. Kodu gönderen kurum veya uygulama (ör. Migros, WhatsApp, e-Devlet)"
+            description = "İSTEĞE BAĞLI. Kodu gönderen kurum veya uygulama (ör. WhatsApp, e-Devlet)"
         )
     )
     override val required = emptyList<String>()

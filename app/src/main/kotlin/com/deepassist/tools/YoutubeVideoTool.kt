@@ -34,7 +34,7 @@ class YoutubeVideoTool : Tool() {
         "include_watched" to ToolProperty(
             type = "boolean",
             description = "İSTEĞE BAĞLI. Kullanıcı daha önce izlediği BELİRLİ bir içeriği adıyla istiyorsa ya da " +
-                "'tekrar/yine izlemek istiyorum' diyorsa true. Genel aramalarda (ör. 'polisiye radyo tiyatrosu') GÖNDERME."
+                "'tekrar/yine izlemek istiyorum' diyorsa true. Genel aramalarda (ör. 'uzay belgeseli') GÖNDERME."
         ),
         "mark_offered_watched" to ToolProperty(
             type = "boolean",

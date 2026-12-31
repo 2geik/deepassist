@@ -102,10 +102,10 @@ object DeviceUtils {
 
     /**
      * Strips common Turkish noun suffixes that STT glues onto names
-     * ("Sevinç'i ara" → transcribed as "sevinci ara").
+     * ("Murat'ı ara" → transcribed as "muratı ara").
      *
-     * Returns candidate stems, longest first. Example for "sevinci":
-     *   ["sevinci", "sevinc"]
+     * Returns candidate stems, longest first. Example for "muratı":
+     *   ["muratı", "murat"]
      */
     fun turkceIsimKirp(query: String): List<String> {
         val q = query.lowercase(turkishLocale).trim()

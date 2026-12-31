@@ -58,13 +58,13 @@ class EmaTextTest {
 
     @Test
     fun longTextIsCutAtSentencesWithAShortFirstPiece() {
-        val text = "Kıl keçisi dayanıklı bir ırktır. Beslemede esas, merada otlatma ile birlikte dönemine uygun ek yemdir. " +
-            "Gebelik, doğum sonrası ve aşım dönemlerinde besleme artırılmalıdır. Temiz su her zaman önünde olmalıdır. " +
-            "Yemler kuru ve küfsüz olmalı, yalama taşı da bulunmalıdır."
+        val text = "Zeytin ağacı dayanıklı bir bitkidir. Bakımda esas, budama ile birlikte dönemine uygun sulama ve gübrelemedir. " +
+            "Çiçeklenme, meyve tutumu ve hasat dönemlerinde sulama artırılmalıdır. Toprak her zaman nemli olmalıdır. " +
+            "Gübre kuru ve yanmış olmalı, dibi de havalandırılmalıdır."
         val pieces = EmaText.chunk(EmaText.spoken(text))
         assertTrue(pieces.size >= 3)
         assertTrue(pieces.first().first.length <= 90)
-        assertEquals("kıl keçisi dayanıklı bir ırktır.", pieces.first().first)
+        assertEquals("zeytin ağacı dayanıklı bir bitkidir.", pieces.first().first)
         assertEquals(EmaText.SENTENCE_PAUSE, pieces.first().second)
         pieces.forEach { (p, _) ->
             assertTrue(p, p.length <= 181)
@@ -85,7 +85,7 @@ class EmaTextTest {
     fun englishIsNotTurkish() {
         assertTrue(EmaText.isTurkish("Saat on altı otuz dört."))
         assertTrue(EmaText.isTurkish("Tamam, hemen bakıyorum"))
-        assertTrue(EmaText.isTurkish("Merhaba Necati"))
+        assertTrue(EmaText.isTurkish("Merhaba Mehmet"))
         assertFalse(EmaText.isTurkish("The weather is nice today and you can go out."))
         assertFalse(EmaText.isTurkish("What is the capital of France?"))
     }

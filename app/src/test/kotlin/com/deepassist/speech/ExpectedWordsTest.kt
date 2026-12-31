@@ -8,8 +8,8 @@ class ExpectedWordsTest {
 
     @Test
     fun namesOfThePeopleCalledMostComeFirst() {
-        val words = ExpectedWords.pick(listOf("Ayşe Teyze", "Sevinç Kaya", "Ömer", "Sevinç Kaya", "Ömer", "Ömer", "Dr. Bülent (Göz)"))
-        assertEquals(listOf("Ömer", "Sevinç", "Kaya", "Ayşe", "Teyze", "Bülent", "Göz"), words.dropWhile { it != "Ömer" })
+        val words = ExpectedWords.pick(listOf("Ayşe Teyze", "Zeynep Kaya", "Murat", "Zeynep Kaya", "Murat", "Murat", "Dr. Bülent (Göz)"))
+        assertEquals(listOf("Murat", "Zeynep", "Kaya", "Ayşe", "Teyze", "Bülent", "Göz"), words.dropWhile { it != "Murat" })
         assertEquals("WhatsApp", words.first())
     }
 

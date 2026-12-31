@@ -12,9 +12,9 @@ class RecipesTest {
         val recipe = Recipes.fromSteps(
             listOf(
                 "1. Uygulama aç \"WhatsApp\" → WhatsApp açıldı",
-                "2. Dokun [6] \"Sevinç – Tamam canım, yarın görüşürüz – 18:02\" → dokunuldu",
+                "2. Dokun [6] \"Zeynep – Tamam canım, yarın görüşürüz – 18:02\" → dokunuldu",
                 "3. Yaz [9] \"akşam geliyorum\" → yazıldı",
-                "4. Onay soruldu: \"Sevinç kişisine \"akşam geliyorum\" mesajını gönderiyorum, onaylıyor musun?\" → cevap: \"evet\"",
+                "4. Onay soruldu: \"Zeynep kişisine \"akşam geliyorum\" mesajını gönderiyorum, onaylıyor musun?\" → cevap: \"evet\"",
                 "5. Onaylanan [10] \"Gönder\" → dokunuldu",
                 "6. Dokun [3] \"Ekle\" → dokunulamadı"
             )
@@ -22,7 +22,7 @@ class RecipesTest {
         assertEquals(
             listOf(
                 "Uygulama aç \"WhatsApp\"",
-                "Dokun \"Sevinç\"",
+                "Dokun \"Zeynep\"",
                 "Yazı alanına istenen metni yaz",
                 "Onay alıp gönder/öde düğmesine dokun"
             ),

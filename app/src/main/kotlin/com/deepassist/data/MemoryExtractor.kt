@@ -29,7 +29,7 @@ class MemoryExtractor(context: Context, private val llm: LlmClient) {
     /** @return false when there was nothing to merge or no usable reply; the memory is unchanged then. */
     suspend fun mergeInterests(): Boolean = mutex.withLock { mergeInterestsLocked() }
 
-    /** Folds narrow interests ("Maltız keçisi", "Saanen keçisi") into a few broad ones once they pile up. */
+    /** Folds narrow interests (one entry per model or product) into a few broad ones once they pile up. */
     private suspend fun mergeInterestsLocked(): Boolean {
         val store = MemoryStore.get(appContext)
         val interests = store.list().filter { MemoryDigest.isInterest(it.text) }
@@ -134,10 +134,10 @@ class MemoryExtractor(context: Context, private val llm: LlmClient) {
             Bir sesli asistanın hafızasında kullanıcının ilgi alanları çok sayıda, fazla ayrıntılı kayda bölünmüş. Görevin: bunları az sayıda GENEL kayıtta birleştirmek.
 
             KURALLAR:
-            - Aynı alana giren her şey TEK kayıt olsun. Hangi ırkı, hangi modeli, hangi videoyu merak ettiği, ölçüler, fiyatlar ve sorduğu soruların ayrıntısı gereksiz; at.
-              Örnek: on ayrı koyun ve keçi ırkı kaydı → "[İlgi alanı] Kullanıcı küçükbaş hayvancılıkla ilgileniyor; koyun ve keçi ırklarını, beslemeyi ve ağıl kurmayı araştırıyor."
+            - Aynı alana giren her şey TEK kayıt olsun. Hangi türü, hangi modeli, hangi videoyu merak ettiği, ölçüler, fiyatlar ve sorduğu soruların ayrıntısı gereksiz; at.
+              Örnek: on ayrı fotoğraf makinesi kaydı → "[İlgi alanı] Kullanıcı fotoğrafçılıkla ilgileniyor; makineleri, objektifleri ve çekim tekniklerini araştırıyor."
             - Müzikte türleri ve en fazla altı sanatçıyı tek kayıtta topla. Yayın ve programlarda da aynısını yap.
-            - Bir kez merak edilip geçilmiş tekil konuları (bir kelimenin kökeni, bir tarif, bir yiyeceğin faydası) tamamen at; başka bir kayda da ekleme.
+            - Bir kez merak edilip geçilmiş tekil konuları (bir kelimenin anlamı, bir tarif, bir tarih) tamamen at; başka bir kayda da ekleme.
             - Uğraştığı, sevdiği ya da düzenli takip ettiği alanları koru; birbiriyle ilgisi olmayanları birleştirme.
             - Kayıtlarda olmayan bir şey ekleme.
             - En fazla 10 kayıt yaz. Her biri "[İlgi alanı]" ile başlayan, en fazla 200 karakterlik kısa bir cümle olsun. Kayıtlarda kullanıcının adı geçiyorsa adını kullan.
@@ -153,17 +153,17 @@ class MemoryExtractor(context: Context, private val llm: LlmClient) {
 
             KAYDET:
             - Kullanıcının kendisi: adı, yaşadığı yer, uğraşı, kendisi söylediyse sağlık durumu.
-            - Yakınları ve ilişkiler: kim kimdir (ör. "Sevinç kullanıcının eşi"); rehberdeki kayıt adı farklıysa onu da yaz.
+            - Yakınları ve ilişkiler: kim kimdir (ör. "Ayşe kullanıcının ablası"); rehberdeki kayıt adı farklıysa onu da yaz.
             - İlgi alanları ve sevdikleri, GENEL olarak: hangi alanlarla uğraştığı, sevdiği müzik ve içerik türleri, birkaç sevdiği sanatçı.
-            - Düzenli alışkanlıklar (ör. geceleri radyo tiyatrosu dinler).
+            - Düzenli alışkanlıklar (ör. sabahları haber dinler).
             - Tercihler ve itirazlar (ör. seçeneklerin kısa okunmasını ister).
             - Kullanıcının asistanı düzelttiği ve tekrar edebilecek durumlar (ör. bir kişiye rehberdekinden farklı bir adla hitap etmesi).
 
             KAYDETME:
             - Tek seferlik işler (birini araması, bir mesaj okutması, bir video açtırması).
-            - Bir kez merak edip sorduğu konular: bir kelimenin kökeni, bir yiyeceğin faydası, bir tarif, bir haber, bir kişi ya da yer. Soru sormak ilgi alanı değildir; yalnızca uğraştığını, sevdiğini ya da düzenli takip ettiğini belli ediyorsa ilgi alanıdır.
+            - Bir kez merak edip sorduğu konular: bir kelimenin anlamı, bir tarif, bir tarih, bir haber, bir kişi ya da yer. Soru sormak ilgi alanı değildir; yalnızca uğraştığını, sevdiğini ya da düzenli takip ettiğini belli ediyorsa ilgi alanıdır.
             - Günlük küçük ayrıntılar (ne yediği içtiği, o günkü planı) ve telefonda o an yaptırdığı ayarlar (yazı boyutu, parlaklık, ses).
-            - İlgi alanının ayrıntısı: tek tek ırklar, ürünler, modeller, ölçüler, fiyatlar, videolar ya da sorduğu sorular. "Koyun ve keçi ırklarını araştırıyor" yeter; hangi ırkı sorduğu gereksiz.
+            - İlgi alanının ayrıntısı: tek tek türler, ürünler, modeller, ölçüler, fiyatlar, videolar ya da sorduğu sorular. "Fotoğraf makinelerini araştırıyor" yeter; hangi modeli sorduğu gereksiz.
             - Anlık bilgiler (hava, saat, haber ve arama sonuçlarının içeriği).
             - Konuşma tanımanın yaptığı tek seferlik yazım ve duyma hataları.
             - Doğrulama kodları, şifreler, banka ve kart bilgileri, telefon numaraları.

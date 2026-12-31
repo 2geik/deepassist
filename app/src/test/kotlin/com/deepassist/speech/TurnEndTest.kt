@@ -10,8 +10,8 @@ class TurnEndTest {
     @Test
     fun wholeRequestsEndSoon() = check(
         TurnEnd.DONE,
-        "Saat kaç?", "Ömer oğlumu ara.", "Birinciyi aç.", "Evet.", "Hayır.", "Dur.", "Tamam.", "Teşekkürler.",
-        "Sesi biraz kıs.", "Yarım saat sonra müziği kapat.", "Yarın hava nasıl olacak?", "Ömer'e akşam yemeğe geliyorum diye mesaj yaz.",
+        "Saat kaç?", "Murat oğlumu ara.", "Birinciyi aç.", "Evet.", "Hayır.", "Dur.", "Tamam.", "Teşekkürler.",
+        "Sesi biraz kıs.", "Yarım saat sonra müziği kapat.", "Yarın hava nasıl olacak?", "Murat'a akşam yemeğe geliyorum diye mesaj yaz.",
         "Yarın sabah yedide beni uyandır.", "Müzik dinlemek istiyorum.", "Akşam geliyorum.", "Dur!"
     )
 
@@ -19,11 +19,11 @@ class TurnEndTest {
     fun somethingIsStillToCome() = check(
         TurnEnd.OPEN,
         // No end mark: the recognizer itself heard no end
-        "Yaralılar hastaneye nakledildikten sonra", "Ömer'e mesaj yaz,", "Mesela",
+        "Yaralılar hastaneye nakledildikten sonra", "Murat'a mesaj yaz,", "Mesela",
         // A full stop too soon: the last word gives it away
-        "Ömer'e.", "Sevinç'i.", "Yarın Ankara'da.", "Saat 5'te.", "YouTube'dan.", "Akşam geliyorum ama.", "Bu yüzden diye.", "Daha güçlü bir rakip olmak için.",
+        "Murat'a.", "Zeynep'i.", "Yarın Ankara'da.", "Saat 5'te.", "YouTube'dan.", "Akşam geliyorum ama.", "Bu yüzden diye.", "Daha güçlü bir rakip olmak için.",
         "Yetişkin oldukları döneme kadar olgunlaşırken.", "Yerin neresinde olduklarını sezerek, koklayarak.", "Eve gidince.",
-        "Halep keçisi hakkında.", "Diğer.", "Ömer'e...", "Şimdi.", ""
+        "Kutup ayısı hakkında.", "Diğer.", "Murat'a...", "Şimdi.", ""
     )
 
     @Test

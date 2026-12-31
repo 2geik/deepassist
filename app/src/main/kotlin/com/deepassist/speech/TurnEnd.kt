@@ -2,12 +2,12 @@ package com.deepassist.speech
 
 /**
  * How finished a request sounds, from its text: how long a silence ends it. People pause in the middle
- * of a sentence ("Ömer'e … akşam geliyorum diye … mesaj yaz"), and ending there would cut them off;
+ * of a sentence ("Murat'a … akşam geliyorum diye … mesaj yaz"), and ending there would cut them off;
  * after "saat kaç?" the same silence is only waiting.
  *
  * The recognizer's own punctuation tells most of it: it left out the end mark in none of 100 finished
  * Turkish recordings and in 58 of 130 pauses inside a sentence. Where it writes a full stop too soon
- * ("…için.", "Ömer'e.") the last word gives it away: Turkish sentences end with the verb.
+ * ("…için.", "Murat'a.") the last word gives it away: Turkish sentences end with the verb.
  *
  * Pure Kotlin (no Android, no lookaround regex) so it is unit-tested on the JVM.
  */
@@ -38,7 +38,7 @@ enum class TurnEnd(val silenceMs: Int) {
             }
         }
 
-        /** "Ömer'e", "Sevinç'i", "YouTube'dan": a name in a case that a verb must follow. */
+        /** "Murat'a", "Zeynep'i", "YouTube'dan": a name in a case that a verb must follow. */
         private fun String.hasCaseSuffix(): Boolean {
             val at = indexOfFirst { it == '\'' || it == '’' }
             return at > 0 && EchoFilter.fold(substring(at + 1)) in CASE_SUFFIXES

@@ -20,7 +20,7 @@ class MemoryTest {
     @Test
     fun oldEssentialsGoBeforeNewInterests() {
         val entries = listOf(entry("a", "[Aile ve yakınlar] Ali, oğlu.", 1), entry("n", "Kullanıcının adı: Ahmet", 1)) +
-            (1..50).map { entry("i$it", "[İlgi alanı] Kullanıcı $it numaralı koyun ırkıyla ilgileniyor.", 10 + it) }
+            (1..50).map { entry("i$it", "[İlgi alanı] Kullanıcı $it numaralı kamera modeliyle ilgileniyor.", 10 + it) }
         val lines = MemoryDigest.lines(entries, maxChars = 300).split('\n')
         assertTrue(lines.toString(), lines.take(2).containsAll(listOf("- [Aile ve yakınlar] Ali, oğlu.", "- Kullanıcının adı: Ahmet")))
         assertTrue("newest interest first: $lines", lines[2].contains(" 50 "))
@@ -48,7 +48,7 @@ class MemoryTest {
     fun mergingKeepsTheRestAndACopy() {
         val (store, file) = store()
         store.add("[Aile ve yakınlar] Elif, eşi.")
-        val ids = (1..4).map { store.add("[İlgi alanı] keçi ırkı $it").id }.toSet()
+        val ids = (1..4).map { store.add("[İlgi alanı] kamera modeli $it").id }.toSet()
         assertTrue(store.replace(ids, listOf("[İlgi alanı] Keçi ırklarını araştırıyor.")))
         assertEquals(
             listOf("[Aile ve yakınlar] Elif, eşi.", "[İlgi alanı] Keçi ırklarını araştırıyor."),
@@ -60,9 +60,9 @@ class MemoryTest {
     @Test
     fun whatIsForgottenIsNotKeptInTheCopy() {
         val (store, file) = store()
-        val ids = (1..3).map { store.add("[İlgi alanı] keçi $it").id }.toSet()
-        store.replace(ids, listOf("[İlgi alanı] Keçiler."))
-        assertEquals(1, store.removeMatching("keçiler"))
+        val ids = (1..3).map { store.add("[İlgi alanı] kamera $it").id }.toSet()
+        store.replace(ids, listOf("[İlgi alanı] Kameralar."))
+        assertEquals(1, store.removeMatching("kameralar"))
         assertFalse(File(file.path + ".before-merge").exists())
     }
 

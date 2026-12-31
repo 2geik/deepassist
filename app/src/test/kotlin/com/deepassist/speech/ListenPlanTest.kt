@@ -76,21 +76,21 @@ class ListenPlanTest {
     @Test
     fun aPauseInTheMiddleOfASentenceDoesNotCutIt() {
         for (pause in listOf(0.5, 1.0, 1.5, 2.2)) {
-            val o = run(Speech(*words(1.0, "Ömer'e"), *words(1.4 + pause, "akşam", "geliyorum", "diye"), *words(2.6 + 2 * pause, "mesaj", "yaz.")))
-            assertEquals("pause $pause", "Ömer'e akşam geliyorum diye mesaj yaz.", o.text())
+            val o = run(Speech(*words(1.0, "Murat'a"), *words(1.4 + pause, "akşam", "geliyorum", "diye"), *words(2.6 + 2 * pause, "mesaj", "yaz.")))
+            assertEquals("pause $pause", "Murat'a akşam geliyorum diye mesaj yaz.", o.text())
         }
     }
 
     @Test
     fun aSecondSentenceSoonAfterTheFirstBelongsToTheRequest() {
-        val o = run(Speech(*words(1.0, "Ömer'e", "mesaj", "yaz."), *words(3.0, "Akşam", "geliyorum.")))
-        assertEquals("Ömer'e mesaj yaz. Akşam geliyorum.", o.text())
+        val o = run(Speech(*words(1.0, "Murat'a", "mesaj", "yaz."), *words(3.0, "Akşam", "geliyorum.")))
+        assertEquals("Murat'a mesaj yaz. Akşam geliyorum.", o.text())
     }
 
     @Test
     fun aSlowPhoneNeverCutsTheUserOff() {
-        val speech = Speech(*words(1.0, "Ömer'e", "mesaj", "yaz."), *words(3.0, "Akşam", "geliyorum."), *words(4.6, "Beklemesinler."))
-        assertEquals("Ömer'e mesaj yaz. Akşam geliyorum. Beklemesinler.", run(speech, slow = 1.5).text())
+        val speech = Speech(*words(1.0, "Murat'a", "mesaj", "yaz."), *words(3.0, "Akşam", "geliyorum."), *words(4.6, "Beklemesinler."))
+        assertEquals("Murat'a mesaj yaz. Akşam geliyorum. Beklemesinler.", run(speech, slow = 1.5).text())
     }
 
     @Test
@@ -184,16 +184,16 @@ class ListenPlanTest {
     @Test
     fun onlyTheUsersWordsAreLeftOfABargeIn() {
         val o = run(
-            Speech(*spoken(0.2).take(6).toTypedArray(), *words(2.7, "bunu", "boşver", "Ömer'i"), *words(5.0, "ara.")),
+            Speech(*spoken(0.2).take(6).toTypedArray(), *words(2.7, "bunu", "boşver", "Murat'ı"), *words(5.0, "ara.")),
             echo = EchoFilter(answer)
         )
-        assertEquals("bunu boşver Ömer'i ara.", o.text())
+        assertEquals("bunu boşver Murat'ı ara.", o.text())
     }
 
     @Test
     fun aSlowPhoneKeepsTheStartOfABargeIn() {
-        val o = run(Speech(*words(4.0, "bunu", "boşver", "Ömer'i", "ara.")), slow = 1.2, echo = EchoFilter(answer))
-        assertEquals("bunu boşver Ömer'i ara.", o.text())
+        val o = run(Speech(*words(4.0, "bunu", "boşver", "Murat'ı", "ara.")), slow = 1.2, echo = EchoFilter(answer))
+        assertEquals("bunu boşver Murat'ı ara.", o.text())
     }
 
     @Test

@@ -66,7 +66,7 @@ object ContactLookup {
      * Whole-query matches on earlier (less-trimmed) stems score higher, as do stems
      * that cover more of the name or start one of its words. A multi-word query also
      * matches when each of its words (suffix trimmed) starts a word of the name, in
-     * any order ("Yazıcı Süleyman", "Ali teyze oğlunu").
+     * any order ("Kaya Süleyman", "Ali amca oğlunu").
      */
     private fun scoreRelevance(name: String, stems: List<String>, wordStems: List<List<String>>): Float {
         if (name.isEmpty()) return 0f

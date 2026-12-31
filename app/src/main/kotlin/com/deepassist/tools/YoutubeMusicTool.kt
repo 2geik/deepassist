@@ -24,7 +24,7 @@ class YoutubeMusicTool : Tool() {
     override val parameters = mapOf(
         "query" to ToolProperty(
             type = "string",
-            description = "Sanatçı: 'Motive', 'Duman'. Şarkı: 'Yung Ouzo Yanılmışım', 'biliyorum evlisin'."
+            description = "Yalnızca sanatçı istendiyse sanatçının adı; şarkı istendiyse sanatçı ve şarkı adı birlikte."
         ),
         "pick" to ToolProperty(
             type = "integer",
