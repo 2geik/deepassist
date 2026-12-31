@@ -37,7 +37,7 @@ import kotlin.math.roundToInt
  * Runtime (8.6M parameters, Apache-2.0, https://github.com/canberk7/ema-lightning). No network and
  * no cost.
  *
- * The three ONNX stages ship in assets/ema/ and are copied to app storage once. Per piece of text
+ * The three stages ship in assets/ema/ (in ONNX Runtime's own format, optimized beforehand) and are mapped from the APK. Per piece of text
  * ([EmaText]) the text stage gives letter durations, the frame timeline is built here, four flow
  * steps make 25 Hz latents, and the decoder turns them into 48 kHz audio one window at a time (one
  * second first, then four). A producer makes the windows while a consumer plays them, so the voice
@@ -84,15 +84,19 @@ class EmaTts(private val context: Context, cacheDir: File? = null) {
     private fun load() {
         val start = SystemClock.elapsedRealtime()
         try {
-            val dir = File(context.filesDir, "ema-$MODEL_VERSION")
-            dir.mkdirs()
+            // Earlier versions kept a copy of the models here, 34 MB each
+            context.filesDir.listFiles { f -> f.name == "ema" || f.name.startsWith("ema-") }?.forEach { it.deleteRecursively() }
             val env = OrtEnvironment.getEnvironment()
             val opts = OrtSession.SessionOptions().apply {
                 setIntraOpNumThreads(THREADS)
                 setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                // The arena never gives back what the longest sentence once needed
+                setCPUArenaAllocator(false)
+                setMemoryPatternOptimization(false)
             }
-            fun session(name: String) = env.createSession(asset(dir, "$name.onnx").path, opts)
-            sessions = Sessions(env, session("text"), session("sound"), session("decoder"))
+            fun session(name: String) = env.createSession(asset("$name.ort"), opts)
+            val made = Sessions(env, session("text"), session("sound"), session("decoder"))
+            sessions = made
             DiagLog.event("Speech", "EMA loaded in ${SystemClock.elapsedRealtime() - start} ms")
         } catch (e: Throwable) {
             loadFailed = true
@@ -100,16 +104,22 @@ class EmaTts(private val context: Context, cacheDir: File? = null) {
         }
     }
 
-    /** The asset as a file in app storage, copied once per model version. */
-    private fun asset(dir: File, name: String): File {
-        val file = File(dir, name)
-        val expected = context.assets.openFd("ema/$name").use { it.length }
-        if (file.length() != expected) {
-            val tmp = File(dir, "$name.tmp")
-            context.assets.open("ema/$name").use { input -> tmp.outputStream().use { input.copyTo(it) } }
-            if (!tmp.renameTo(file)) throw java.io.IOException("can't place $name")
-        }
-        return file
+    /** The model where it lies in the APK (stored uncompressed), mapped rather than read. */
+    private fun asset(name: String): ByteBuffer = context.assets.openFd("ema/$name").use { fd ->
+        fd.createInputStream().use { it.channel.map(java.nio.channels.FileChannel.MapMode.READ_ONLY, fd.startOffset, fd.length) }
+    }
+
+    /** Gives the model's memory back once nothing is being said; [warmUp] loads it again. */
+    suspend fun release() = speaking.withLock {
+        val old = synchronized(this) {
+            if (loading?.isDone == false) return@withLock
+            loading = null
+            sessions.also { sessions = null }
+        } ?: return@withLock
+        old.text.close()
+        old.sound.close()
+        old.decoder.close()
+        DiagLog.event("Speech", "EMA released")
     }
 
     fun hasCached(text: String): Boolean = phraseCache?.has(text) == true

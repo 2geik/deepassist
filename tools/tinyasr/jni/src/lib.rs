@@ -173,3 +173,20 @@ fn pin(cpus: &[usize]) {
 
 #[cfg(not(any(target_os = "android", target_os = "linux")))]
 fn pin(_: &[usize]) {}
+
+/// Hands freed memory back to the system: Android's allocator keeps it for a while otherwise
+/// (46 MB after both speech models were released).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_deepassist_speech_TinyAsrNative_purge(_: JNIEnv, _: JClass) {
+    #[cfg(target_os = "android")]
+    unsafe {
+        unsafe extern "C" {
+            fn mallopt(option: libc::c_int, value: libc::c_int) -> libc::c_int;
+        }
+        const M_PURGE: libc::c_int = -101; // Android 9
+        const M_PURGE_ALL: libc::c_int = -104; // Android 14, every thread's cache too
+        if mallopt(M_PURGE_ALL, 0) == 0 {
+            mallopt(M_PURGE, 0);
+        }
+    }
+}

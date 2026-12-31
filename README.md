@@ -42,6 +42,12 @@ A second model can be set up as a backup, from any provider or as another model 
 
 For development, a debug build can take keys from `.env` instead (copy `.env.example`): `META_API_KEY`, `DEEPSEEK_API_KEY` as its fallback, and the optional `TAVILY_API_KEY`. A key entered in the app takes precedence. Release builds never contain keys from `.env`.
 
+### A light build for your own phone
+
+`./gradlew assemblePersonal` makes an APK as small and light as the release that still has your `.env` keys and the adb test hooks, signed with your debug key so that it installs over a debug build. Do not share it. Its log is read with `adb shell am broadcast -p com.deepassist -a com.deepassist.DUMP_DIAG` and `adb logcat -d -s Diag`, as `run-as` needs a debug build. Release and personal builds run through R8: what is reached only by name needs a rule in `app/proguard-rules.pro`.
+
+The app is for 64-bit phones only (`arm64-v8a`). Both speech models are loaded when a session starts and given back two minutes after the last one.
+
 ## How it is organized
 
 | Location | Purpose |
@@ -56,7 +62,7 @@ For development, a debug build can take keys from `.env` instead (copy `.env.exa
 
 ## Keys, endpoints, and data
 
-`.env` and `local.properties` are ignored by Git. A key entered in the settings is stored on the phone, encrypted with the Android Keystore where the device supports it, and is sent only to the provider you chose. Use a revocable key with a spending limit. **Do not share debug APKs:** they embed the values from your `.env`, and anyone with the APK can extract them.
+`.env` and `local.properties` are ignored by Git. A key entered in the settings is stored on the phone, encrypted with the Android Keystore where the device supports it, and is sent only to the provider you chose. Use a revocable key with a spending limit. **Do not share debug or personal APKs:** they embed the values from your `.env`, and anyone with the APK can extract them.
 
 API endpoint URLs in the source identify public services; the URLs themselves are not credentials. Do not put tokens in URLs, source files, screenshots, issue reports, or logs. If a key was committed previously, deleting it in a later commit does not remove it from Git history: revoke it first.
 

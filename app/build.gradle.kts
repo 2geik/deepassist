@@ -29,7 +29,8 @@ android {
 
         // Phones only: CameraX and ML Kit ship native code for every ABI otherwise
         ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+            // 64-bit only: TinyASR doesn't run on 32-bit phones, and their libraries were 33 MB
+            abiFilters += "arm64-v8a"
         }
 
     }
@@ -38,15 +39,27 @@ android {
         val keys = listOf("DEEPSEEK_API_KEY", "TAVILY_API_KEY", "META_API_KEY")
         debug {
             keys.forEach { buildConfigField("String", it, envBuildConfigString(it)) }
+            buildConfigField("boolean", "TEST_HOOKS", "true")
         }
         release {
             // Anyone can read the keys out of an APK: a release never carries the developer's
             keys.forEach { buildConfigField("String", it, "\"\"") }
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            buildConfigField("boolean", "TEST_HOOKS", "false")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+        }
+        // For your own phone: as small and light as the release, with your .env keys and the adb
+        // hooks of a debug build. It installs over a debug build. Not for sharing.
+        create("personal") {
+            initWith(getByName("release"))
+            matchingFallbacks += "release"
+            signingConfig = signingConfigs.getByName("debug")
+            keys.forEach { buildConfigField("String", it, envBuildConfigString(it)) }
+            buildConfigField("boolean", "TEST_HOOKS", "true")
         }
     }
 
@@ -56,10 +69,18 @@ android {
     }
 
     androidResources {
-        // EMA's ONNX models are copied out of the APK once and memory-mapped from there
+        // EMA's models and the voice detector are mapped straight from the APK
         noCompress += "onnx"
+        noCompress += "ort"
         // TinyASR's model is mapped straight from the APK, never copied
         noCompress += "tzf"
+    }
+
+    sourceSets {
+        getByName("personal") {
+            kotlin.srcDir("src/debug/kotlin")
+            manifest.srcFile("src/debug/AndroidManifest.xml")
+        }
     }
 
     testOptions {

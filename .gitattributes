@@ -1,2 +1,2 @@
-app/src/main/assets/ema/*.onnx filter=lfs diff=lfs merge=lfs -text
+app/src/main/assets/ema/* filter=lfs diff=lfs merge=lfs -text
 app/src/main/assets/tinyasr/* filter=lfs diff=lfs merge=lfs -text

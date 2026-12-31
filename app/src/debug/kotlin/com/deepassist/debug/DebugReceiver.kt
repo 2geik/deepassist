@@ -110,6 +110,9 @@ class DebugReceiver : BroadcastReceiver() {
                 val count = if (text.length < 8) 0 else MemoryStore.get(context).removeMatching(text)
                 DiagLog.event("Debug", "memory forgot $count")
             }
+            // run-as needs a debuggable build; the personal one is read this way
+            ACTION_DUMP_DIAG -> java.io.File(context.filesDir, "diag.log").takeIf { it.exists() }?.readLines()
+                ?.takeLast(intent.getIntExtra("lines", 40))?.forEach { Log.i("Diag", it) }
             ACTION_DUMP_SCREEN -> {
                 val service = AccessibilitySvc.instance
                 if (service == null) {
@@ -120,6 +123,38 @@ class DebugReceiver : BroadcastReceiver() {
                 Log.i("ScreenDump", "poor=${screen?.poor} caps=${AccessibilitySvc.hasScreenCapabilities()}")
                 screen?.elements?.forEach {
                     Log.i("ScreenDump", "${it.line()} <${it.node.className} ${it.bounds.toShortString()} range=${it.node.rangeInfo != null}>")
+                }
+                // Boxes without a name: everything else the page tells about them
+                screen?.elements?.filter { it.checkable && it.label.isBlank() }?.take(4)?.forEach { e ->
+                    val n = e.node
+                    Log.i("ScreenDump", "unnamed [${e.id}] state=${if (android.os.Build.VERSION.SDK_INT >= 30) n.stateDescription else null} " +
+                        "hint=${n.hintText} tip=${if (android.os.Build.VERSION.SDK_INT >= 28) n.tooltipText else null} id=${n.viewIdResourceName} " +
+                        "children=${n.childCount} labeledBy=${n.labeledBy?.text} extras=${n.extras.keySet().associateWith { k -> n.extras.get(k).toString().take(60) }}")
+                    n.parent?.let { p ->
+                        Log.i("ScreenDump", "  parent ${p.className} text=${p.text} desc=${p.contentDescription} children=" +
+                            (0 until minOf(p.childCount, 6)).map { i -> p.getChild(i)?.let { c -> "${c.className}:${c.text}/${c.contentDescription}/${c.isVisibleToUser}" } })
+                    }
+                }
+                // --es find "TL": every text on the page with it, scrolled away or not, to check an answer against
+                intent.getStringExtra("find")?.let { wanted ->
+                    fun walk(n: android.view.accessibility.AccessibilityNodeInfo?, depth: Int) {
+                        if (n == null || depth > 60) return
+                        listOfNotNull(n.text, n.contentDescription).firstOrNull { wanted in it }
+                            ?.let { Log.i("ScreenDump", "found <${n.className}> $it") }
+                        for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1)
+                    }
+                    walk(service.rootInActiveWindow, 0)
+                }
+                // --es type "text": into the first field of the page
+                intent.getStringExtra("type")?.let { text ->
+                    val field = screen?.elements?.firstOrNull { it.web && it.editable }?.node
+                    val args = android.os.Bundle().apply { putCharSequence(android.view.accessibility.AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text) }
+                    Log.i("ScreenDump", "type: ${field?.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SET_TEXT, args)}")
+                }
+                // --es click "label": the plain accessibility click, to see whether an app or a page obeys it
+                intent.getStringExtra("click")?.let { label ->
+                    val target = screen?.elements?.firstOrNull { label in it.label }
+                    Log.i("ScreenDump", "click $label: ${target?.node?.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)}")
                 }
             }
         }
@@ -190,6 +225,7 @@ class DebugReceiver : BroadcastReceiver() {
         const val ACTION_FORGET_MEMORY = "com.deepassist.FORGET_MEMORY"
         const val ACTION_DEBUG_UI = "com.deepassist.DEBUG_UI"
         const val ACTION_DEBUG_HEAR = "com.deepassist.DEBUG_HEAR"
+        const val ACTION_DUMP_DIAG = "com.deepassist.DUMP_DIAG"
         const val ACTION_DUMP_SCREEN = "com.deepassist.DUMP_SCREEN"
         const val ACTION_DEBUG_STT = "com.deepassist.DEBUG_STT"
         const val ACTION_DEBUG_TTS = "com.deepassist.DEBUG_TTS"

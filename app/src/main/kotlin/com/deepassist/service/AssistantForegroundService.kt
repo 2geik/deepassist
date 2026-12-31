@@ -146,7 +146,7 @@ class AssistantForegroundService : Service() {
     @Volatile private var waitingPaused = false
     private var screenOffReceiver: BroadcastReceiver? = null
     @Volatile private var hadError = false
-    @Volatile private var sttReleaseJob: Job? = null
+    @Volatile private var modelReleaseJob: Job? = null
 
     // The final answer is being spoken; the user may cut it short and talk instead
     @Volatile private var answerSpeaking = false
@@ -179,11 +179,10 @@ class AssistantForegroundService : Service() {
         llm = LlmSetup.client(secureStore)
         memoryExtractor = MemoryExtractor(this, llm)
         emaTts = EmaTts(applicationContext, java.io.File(cacheDir, "tts_phrases_ema"))
-        emaTts.warmUp() // the model takes about 3 s to load; keep it for the life of the service
         androidTts = AndroidTts(this)
         earcons = Earcons(this)
         tinyAsr = TinyAsr(applicationContext).apply { phrases = { ExpectedWords.load(applicationContext) } }
-        localStt = LocalStt(tinyAsr) { (if (BuildConfig.DEBUG) debugMicrophone?.invoke() else null) ?: Mic.open() }
+        localStt = LocalStt(tinyAsr) { (if (BuildConfig.TEST_HOOKS) debugMicrophone?.invoke() else null) ?: Mic.open() }
         androidStt = AndroidStt(this)
         toolRegistry = ToolRegistry({ question -> askUser(question) }, llm)
         Tool.playEarcon = { earcons.play(it) }
@@ -235,7 +234,7 @@ class AssistantForegroundService : Service() {
             ACTION_VOICE_TRIGGER, ACTION_POWER_TRIGGER, ACTION_TAP_TRIGGER ->
                 handleTrigger(intent?.getStringExtra(EXTRA_RESUME_CHAT_ID))
             // Debug builds only: adb types the first request instead of the microphone
-            ACTION_DEBUG_PROMPT -> if (BuildConfig.DEBUG) {
+            ACTION_DEBUG_PROMPT -> if (BuildConfig.TEST_HOOKS) {
                 handleTrigger(debugPrompt = intent?.getStringExtra(EXTRA_DEBUG_TEXT))
             }
             ACTION_END_SESSION -> endCurrentSession()
@@ -274,7 +273,7 @@ class AssistantForegroundService : Service() {
             endCurrentSession()
         }
         val generation = sessionGeneration.incrementAndGet()
-        sttReleaseJob?.cancel()
+        modelReleaseJob?.cancel()
         tinyAsr.warmUp() // a no-op while it is still loaded
         listening.set(true)
         processing.set(true)
@@ -430,7 +429,7 @@ class AssistantForegroundService : Service() {
                     currentChatId = null
                     if (!hadError) updateNotification(computeStatusText())
                     hadError = false
-                    releaseSttLater()
+                    releaseModelsLater()
                 }
                 wakeLock?.let { runCatching { it.release() } }
                 // Learn durable facts from this session in the background, however it ended
@@ -485,18 +484,20 @@ class AssistantForegroundService : Service() {
 
     private fun sttUsable(): Boolean =
         !sttOnAndroid && tinyAsr.usable && SystemClock.elapsedRealtime() >= sttDownUntil &&
-            !(BuildConfig.DEBUG && debugSttMode == SPEECH_MODE_ANDROID)
+            !(BuildConfig.TEST_HOOKS && debugSttMode == SPEECH_MODE_ANDROID)
 
     private fun emaUsable(): Boolean =
         !ttsOnDevice && SystemClock.elapsedRealtime() >= emaDownUntil &&
-            !(BuildConfig.DEBUG && debugTtsMode == SPEECH_MODE_ANDROID)
+            !(BuildConfig.TEST_HOOKS && debugTtsMode == SPEECH_MODE_ANDROID)
 
     /** Gives the recognizer's memory back once nobody has talked for a while. */
-    private fun releaseSttLater() {
-        sttReleaseJob?.cancel()
-        sttReleaseJob = serviceScope.launch {
-            delay(STT_KEEP_MS)
+    private fun releaseModelsLater() {
+        modelReleaseJob?.cancel()
+        modelReleaseJob = serviceScope.launch {
+            delay(MODELS_KEEP_MS)
             tinyAsr.release()
+            emaTts.release()
+            tinyAsr.purgeMemory()
         }
     }
 
@@ -956,7 +957,7 @@ class AssistantForegroundService : Service() {
                 }
             }
             try {
-                val forcedAndroid = BuildConfig.DEBUG && debugTtsMode == SPEECH_MODE_ANDROID
+                val forcedAndroid = BuildConfig.TEST_HOOKS && debugTtsMode == SPEECH_MODE_ANDROID
                 val outcome = if (emaUsable() || (phrase != null && !forcedAndroid && emaTts.hasCached(phrase))) {
                     emaTts.speak(source, phrase)
                 } else {
@@ -1594,7 +1595,13 @@ class AssistantForegroundService : Service() {
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         // The phone is short of memory: the recognizer is quick to load again
-        if (level >= TRIM_MEMORY_BACKGROUND && !sessionActive) tinyAsr.release()
+        if (level >= TRIM_MEMORY_BACKGROUND && !sessionActive) {
+            tinyAsr.release()
+            serviceScope.launch {
+                emaTts.release()
+                tinyAsr.purgeMemory()
+            }
+        }
     }
 
     companion object {
@@ -1678,7 +1685,7 @@ class AssistantForegroundService : Service() {
         private const val ASK_USER_TIMEOUT_MS = 60_000L
 
         /** The recognizer stays loaded this long after a session, for the next one. */
-        private const val STT_KEEP_MS = 5 * 60 * 1000L
+        private const val MODELS_KEEP_MS = 2 * 60 * 1000L
 
         /** After a STT / EMA failure, the next sessions start on Android's for this long. */
         private const val FALLBACK_HOLD_MS = 2 * 60 * 1000L

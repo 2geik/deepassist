@@ -23,6 +23,9 @@ internal object TinyAsrNative {
     external fun dropBefore(ear: Long, frame: Long)
     external fun decode(ear: Long, from: Long, to: Long, beam: Int, tail: Boolean, lane: Int): String?
     external fun pinThread(little: Boolean)
+
+    /** Returns freed native memory, ONNX Runtime's too, to the system. */
+    external fun purge()
 }
 
 /** A recognized word and the frames (40 ms each, from the start of the listen) it was said in. */
@@ -142,6 +145,11 @@ class TinyAsr(context: Context) : Recognizer {
             loading = null
         }
         DiagLog.event("Speech", "TinyASR released")
+    }
+
+    /** After the models were released: the allocator would keep their memory for itself. */
+    fun purgeMemory() {
+        runCatching { TinyAsrNative.purge() }
     }
 
     override suspend fun open(): Recognizer.Ear? {
