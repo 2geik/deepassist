@@ -15,7 +15,7 @@ data class MemoryEntry(
     val updatedAt: Long = 0L
 )
 
-class MemoryStore private constructor(private val file: File) {
+class MemoryStore internal constructor(private val file: File) {
 
     private val gson = Gson()
     private val entries: MutableList<MemoryEntry> = CopyOnWriteArrayList()
@@ -58,9 +58,10 @@ class MemoryStore private constructor(private val file: File) {
             createdAt = System.currentTimeMillis()
         )
         entries.add(entry)
-        // Cap at MAX_ENTRIES, drop oldest (first in list)
+        // Full: the oldest interest goes first. The oldest entries of all are the user's name and family
         while (entries.size > MAX_ENTRIES) {
-            entries.removeAt(0)
+            val interest = entries.indexOfFirst { MemoryDigest.isInterest(it.text) }
+            entries.removeAt(interest.coerceAtLeast(0))
         }
         persist()
         return entry
@@ -88,11 +89,34 @@ class MemoryStore private constructor(private val file: File) {
         return true
     }
 
+    /**
+     * Puts [texts] in the place of the entries [ids] (many narrow ones merged into a few). The
+     * file as it was is kept next to it as "*.before-merge". False, and nothing changed, when
+     * that copy can't be made.
+     */
+    @Synchronized
+    fun replace(ids: Set<String>, texts: List<String>): Boolean {
+        ensureLoaded()
+        val clean = texts.map { it.trim().take(MAX_TEXT) }.filter { it.isNotBlank() }
+        if (clean.isEmpty() || entries.none { it.id in ids }) return false
+        val saved = runCatching { file.copyTo(copyBeforeMerge, overwrite = true) }.isSuccess
+        if (!saved) return false
+        val now = System.currentTimeMillis()
+        entries.removeAll { it.id in ids }
+        clean.filter { findSame(it) == null }
+            .forEach { entries.add(MemoryEntry(UUID.randomUUID().toString(), it, createdAt = now)) }
+        persist()
+        return true
+    }
+
     @Synchronized
     fun remove(id: String): Boolean {
         ensureLoaded()
         val removed = entries.removeAll { it.id == id }
-        if (removed) persist()
+        if (removed) {
+            persist()
+            dropCopy()
+        }
         return removed
     }
 
@@ -104,6 +128,7 @@ class MemoryStore private constructor(private val file: File) {
         if (toRemove.isEmpty()) return 0
         entries.removeAll(toRemove)
         persist()
+        dropCopy()
         return toRemove.size
     }
 
@@ -111,7 +136,15 @@ class MemoryStore private constructor(private val file: File) {
     fun clear() {
         entries.clear()
         runCatching { file.delete() }
+        dropCopy()
         loaded = true // still loaded, just empty
+    }
+
+    private val copyBeforeMerge get() = File("${file.absolutePath}.before-merge")
+
+    /** Something was forgotten on purpose: it must not live on in the copy. */
+    private fun dropCopy() {
+        runCatching { copyBeforeMerge.delete() }
     }
 
     private fun findSame(text: String): MemoryEntry? {
